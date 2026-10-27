@@ -51,6 +51,34 @@ const WA_MEDIA_SEND_RETRIES = Math.max(0, Number(process.env.WA_MEDIA_SEND_RETRI
 // signal-cli is overloaded by a burst from a busy group. Retry a few times.
 const SIGNAL_SEND_RETRIES = Math.max(0, Number(process.env.SIGNAL_SEND_RETRIES || 2));
 const SIGNAL_SEND_RETRY_DELAY_MS = Math.max(200, Number(process.env.SIGNAL_SEND_RETRY_DELAY_MS || 1500));
+// FastAPI (GOI ingest) occasionally times out / returns 5xx when its single
+// uvicorn worker is briefly blocked by a burst (the request's client then
+// disconnects and the intercept is dropped on the GOI side). There was no
+// retry, so a transient GOI stall lost messages. Retry transient failures.
+const FASTAPI_RETRIES = Math.max(0, Number(process.env.FASTAPI_RETRIES || 2));
+const FASTAPI_RETRY_DELAY_MS = Math.max(200, Number(process.env.FASTAPI_RETRY_DELAY_MS || 2000));
+// --- WAHA (NOWEB) WhatsApp transport — migration ---
+// WA_ENGINE picks the WhatsApp transport, in three stages:
+//   'webjs'  (default) — everything via whatsapp-web.js (Chromium). Unchanged.
+//   'hybrid'           — webjs still RECEIVES; all WA SENDS go via WAHA. Fixes
+//                        the Chromium media-send hang immediately (Chromium
+//                        still runs, so CPU is not freed yet). Safe middle step.
+//   'waha'             — full cutover: WAHA receives (webhook forwards) AND
+//                        sends; webjs is not started → the core is freed.
+// The WAHA webhook runs in SHADOW (observe + log, never send) whenever
+// WA_ENGINE !== 'waha', so it is safe to run beside live webjs.
+const WA_ENGINE = String(process.env.WA_ENGINE || 'webjs').trim().toLowerCase();
+// Route outgoing WA sends through WAHA in 'hybrid' and 'waha' modes.
+const WA_SEND_VIA_WAHA = WA_ENGINE === 'hybrid' || WA_ENGINE === 'waha';
+const WAHA_API_URL = String(process.env.WAHA_API_URL || 'http://localhost:3006').trim().replace(/\/+$/, '');
+const WAHA_API_KEY = String(process.env.WAHA_API_KEY || '').trim();
+const WAHA_SESSION = String(process.env.WAHA_SESSION || 'default').trim();
+const WAHA_WEBHOOK_SECRET = String(process.env.WAHA_WEBHOOK_SECRET || '').trim();
+// WAHA sends occasionally fail with a transient WhatsApp/Baileys error (HTTP
+// 500 "not-acceptable") — like the webjs/Signal/FastAPI paths, retry before
+// giving up so a momentary hiccup doesn't drop a forward/push.
+const WAHA_SEND_RETRIES = Math.max(0, Number(process.env.WAHA_SEND_RETRIES || 2));
+const WAHA_SEND_RETRY_DELAY_MS = Math.max(200, Number(process.env.WAHA_SEND_RETRY_DELAY_MS || 1500));
 const SIGNAL_RAW_CAPTURE = String(process.env.SIGNAL_RAW_CAPTURE || '0').trim() === '1';
 const DEBUG_ROUTING = String(process.env.DEBUG_ROUTING || '0').trim() === '1';
 // Перекриття вікна опитування Signal (мс): sinceTs зсувається назад на цей час,
@@ -177,6 +205,7 @@ const WHATSAPP_CHATS_CACHE_FILE = path.join(DATA_DIR, 'whatsapp-chats-cache.json
 // Зберігається між рестартами бота, щоб overlap-буфер bridge не спричиняв
 // повторного надсилання повідомлень, що були оброблені до рестарту.
 const SIGNAL_SEEN_IDS_FILE = path.join(DATA_DIR, 'signal-seen-ids.json');
+const WA_SEEN_IDS_FILE = path.join(DATA_DIR, 'wa-seen-ids.json');
 const MESSENGER_CHATS_CACHE_TTL_MS = Math.max(
   60_000,
   Number(process.env.MESSENGER_CHATS_CACHE_TTL_MS || 30 * 60 * 1000)
@@ -1240,13 +1269,36 @@ function getAddonState(flowId) {
 }
 
 // Parse "dd.mm.yyyy, hh:mm:ss" from the first line of message text.
-// Returns UTC ms or null. Message time is assumed to be UTC+3.
+// Returns UTC ms or null. Message time is Europe/Kyiv local (DST-aware).
+// Europe/Kyiv offset (ms ahead of UTC) at a given UTC instant — DST-aware
+// (+3h summer / +2h winter). Replaces the old hard-coded -3h, which broke on the
+// 2026-10-25 DST fall-back and made delays read 60 min too high.
+function kyivOffsetMs(utcMs) {
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Europe/Kyiv', hour12: false,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit'
+  });
+  const p = {};
+  for (const part of dtf.formatToParts(new Date(utcMs))) p[part.type] = part.value;
+  const asUtc = Date.UTC(+p.year, +p.month - 1, +p.day, (+p.hour) % 24, +p.minute, +p.second);
+  return asUtc - utcMs;
+}
+
+// Interpret (y, mo, d, h, mi, s) as Europe/Kyiv wall-clock -> UTC epoch ms (DST-aware).
+function kyivWallToUtcMs(y, mo, d, h, mi, s) {
+  const guess = Date.UTC(y, mo - 1, d, h, mi, s || 0);
+  let utc = guess - kyivOffsetMs(guess);
+  utc = guess - kyivOffsetMs(utc); // second pass for DST-boundary safety
+  return utc;
+}
+
 function parseMessageTimestamp(text) {
   const firstLine = String(text || '').split('\n')[0].trim();
   const m = firstLine.match(/(\d{2})\.(\d{2})\.(\d{4}),\s*(\d{2}):(\d{2}):(\d{2})/);
   if (!m) return null;
   const [, dd, mm, yyyy, hh, mi, ss] = m;
-  return Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd), Number(hh) - 3, Number(mi), Number(ss));
+  return kyivWallToUtcMs(Number(yyyy), Number(mm), Number(dd), Number(hh), Number(mi), Number(ss));
 }
 
 function formatDuration(totalSec) {
@@ -1258,10 +1310,11 @@ function formatDuration(totalSec) {
   return `${min} хв ${sec} сек`;
 }
 
-// Returns max idle minutes for the current UTC+3 time based on flow config.
+// Returns max idle minutes for the current Kyiv time based on flow config.
 function getMaxIdleMinutes(cfg) {
-  const nowUtc3 = new Date(Date.now() + 3 * 60 * 60 * 1000);
-  const nowMins = nowUtc3.getUTCHours() * 60 + nowUtc3.getUTCMinutes();
+  const now = Date.now();
+  const nowKyiv = new Date(now + kyivOffsetMs(now)); // DST-aware (+3/+2)
+  const nowMins = nowKyiv.getUTCHours() * 60 + nowKyiv.getUTCMinutes();
   const [h1 = 4, m1 = 0] = String(cfg.time1 || '04:00').split(':').map(Number);
   const [h2 = 19, m2 = 0] = String(cfg.time2 || '19:00').split(':').map(Number);
   const t1 = h1 * 60 + m1;
@@ -1350,6 +1403,49 @@ function startAddonCheckers() {
         }
       }
     }
+
+    // ── Outbound delivery stall: ack-flow starvation ──
+    // A real stall = we keep sending but NOTHING gets a WhatsApp server-ack for a
+    // sustained window. (Per-message acks are too sporadic on NOWEB to alarm on
+    // individually — see the note above recordPendingDelivery.)
+    if (WA_DELIVERY_MONITOR) {
+      // prune pendingDeliveries older than 24h so the map can't grow unbounded
+      // during a long stall (we still keep up to 24h to measure flush latency).
+      for (const [rid, info] of pendingDeliveries) {
+        if (now - info.sentAt > 24 * 3600 * 1000) pendingDeliveries.delete(rid);
+      }
+      const ackAgeSec = Math.round((now - lastServerAckAt) / 1000);
+      const ackStall = sendsSinceServerAck >= WA_DELIVERY_STALL_MIN_SENDS && ackAgeSec > WA_DELIVERY_STALL_SEC;
+      if (ackStall) {
+        // Corroboration: a REAL socket stall also produces hard sendText failures
+        // in the same window. A pure ack gap with zero failures is almost always
+        // NOWEB ack sparsity (quiet hours), NOT a stall — see recordPendingDelivery note.
+        const failsInWindow = failsWithin(WA_DELIVERY_STALL_SEC * 1000);
+        pushLogThrottled('wa_delivery_stall', 300000, 'ERROR',
+          'WA OUTBOUND DELIVERY STALLED: no WhatsApp server-ack despite active sends', {
+            sendsSinceAck: sendsSinceServerAck,
+            lastAckAgoMin: Math.round(ackAgeSec / 60),
+            sendFailuresInWindow: failsInWindow,
+            pendingTracked: pendingDeliveries.size,
+            totalSends,
+            totalServerAcks,
+            thresholdMin: Math.round(WA_DELIVERY_STALL_SEC / 60)
+          });
+        // Watchdog: only restart when the stall is CORROBORATED by ≥1 real send
+        // failure. An uncorroborated ack gap is likely false — don't restart
+        // (an unnecessary restart risks stale-replay into live groups).
+        // (The send-failure-BURST path still fires inline from recordSendFailure.)
+        if (WA_WATCHDOG && now - lastWahaRecoverAt >= WA_WATCHDOG_COOLDOWN_MS) {
+          if (failsInWindow >= 1) {
+            wahaRecoverSession('ack-flow-stall').catch(() => {});
+          } else {
+            pushLogThrottled('wa_stall_uncorroborated', 300000, 'WARN',
+              'WA ack-stall NOT restarted (0 send failures in window — likely NOWEB ack sparsity, not a real stall)',
+              { lastAckAgoMin: Math.round(ackAgeSec / 60), sendsSinceAck: sendsSinceServerAck });
+          }
+        }
+      }
+    }
   }, 60000);
 }
 
@@ -1434,6 +1530,9 @@ function panelAuthMiddleware(req, res, next) {
   if (p === '/login.html') return next();
   if (p === '/pulse.html') return next(); // read-only health widget — no auth required
   if (p === '/favicon.ico') return next();
+  // WAHA (NOWEB) webhook — machine-to-machine from the local WAHA container;
+  // guarded by WAHA_WEBHOOK_SECRET in the handler, not by the panel cookie.
+  if (p === '/api/waha/webhook' && req.method === 'POST') return next();
   if (p === '/api/panel-auth/login' && req.method === 'POST') return next();
   if (p === '/api/panel-auth/logout' && req.method === 'POST') return next();
   if (p === '/api/panel-auth/me') return next();
@@ -2572,16 +2671,30 @@ async function requestSignalLinkQr(deviceName, options = {}) {
 }
 
 // Maximum log file sizes before auto-truncation (prevents ENOSPC crashes).
-const LOG_MAX_BYTES = 20 * 1024 * 1024;        // 20 MB — bot.log
+const LOG_MAX_BYTES = 50 * 1024 * 1024;        // 50 MB — bot.log
 const SIGNAL_RAW_MAX_BYTES = 50 * 1024 * 1024; // 50 MB — signal_raw.ndjson
 
 function truncateFileIfTooLarge(filePath, maxBytes) {
   try {
     const stat = fs.statSync(filePath);
     if (stat.size > maxBytes) {
+      // Keep the most recent ~half instead of wiping everything — otherwise all
+      // forensics vanish each time the cap is hit (bit us diagnosing stale floods).
+      const keepBytes = Math.floor(maxBytes / 2);
+      const fd = fs.openSync(filePath, 'r');
+      let tail;
+      try {
+        const buf = Buffer.alloc(keepBytes);
+        fs.readSync(fd, buf, 0, keepBytes, stat.size - keepBytes);
+        tail = buf.toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      const nl = tail.indexOf('\n'); // drop the partial first line
+      if (nl >= 0) tail = tail.slice(nl + 1);
       fs.writeFileSync(
         filePath,
-        `[auto-truncated at ${new Date().toISOString()} — file exceeded ${Math.round(maxBytes / 1024 / 1024)} MB]\n`,
+        `[auto-truncated at ${new Date().toISOString()} — kept last ~${Math.round(keepBytes / 1024 / 1024)} MB of ${Math.round(stat.size / 1024 / 1024)} MB]\n${tail}`,
         'utf8'
       );
     }
@@ -2689,15 +2802,403 @@ function getChatId(msg) {
   return msg.fromMe ? msg.to : msg.from;
 }
 
+// WAHA (NOWEB) send over HTTP. endpoint: 'sendText' | 'sendImage' | 'sendFile'.
+// Used when WA_SEND_VIA_WAHA (engine 'hybrid'/'waha'). Throws on failure, like
+// the webjs path, so existing callers' catch/log handling is unchanged.
+// --- Delivery monitor: track send -> WhatsApp server-ack latency --------------
+// WAHA's fromMe echo is OPTIMISTIC (fires when queued, not when delivered). The
+// real delivery signal is the message.ack event (ack>=2 = reached WhatsApp
+// servers), which delayMeter cannot see (it only measures SWBot's forward time).
+//
+// NOTE on WAHA NOWEB CORE (verified 2026-10-26): ack>=2 is surfaced only
+// SPORADICALLY per message — many group sends (and even self-chat sends) never
+// emit a server-ack at all, so per-message "stuck" tracking false-positives on
+// normal traffic. BUT in aggregate, across the whole send stream, some message
+// acks every minute or two (measured ~8 server-acks per 44 sends in ~5 min).
+// So the robust detector is ack-FLOW STARVATION: zero server-acks across the
+// entire stream for a sustained window WHILE we are actively sending = a real
+// outbound delivery stall (the "18h-late flood" symptom). pendingDeliveries is
+// kept only to measure per-message latency on the acks we DO get — so when a
+// stall finally flushes, "delivery was slow (finally acked)" prints the true
+// (e.g. 18h) latency. It is NOT used to raise the stall alarm.
+const WA_DELIVERY_MONITOR = String(process.env.WA_DELIVERY_MONITOR || 'on').toLowerCase() !== 'off';
+const WA_DELIVERY_STUCK_SEC = Number(process.env.WA_DELIVERY_STUCK_SEC || 120); // latency log threshold (informational)
+const WA_DELIVERY_STALL_SEC = Number(process.env.WA_DELIVERY_STALL_SEC || 1800); // no server-ack this long + active sends = stall alarm
+const WA_DELIVERY_STALL_MIN_SENDS = Number(process.env.WA_DELIVERY_STALL_MIN_SENDS || 15); // need this many unacked sends to call it a stall
+const WA_DELIVERY_DEBUG = String(process.env.WA_DELIVERY_DEBUG || '0') === '1';
+const pendingDeliveries = new Map(); // rawId -> { sentAt, target, kind, preview }
+// Aggregate ack-flow liveness (the actual stall detector):
+let lastServerAckAt = Date.now(); // last time ANY message got ack>=2
+let sendsSinceServerAck = 0;      // sends recorded since the last server-ack
+let totalSends = 0;
+let totalServerAcks = 0;
+
+// ── Watchdog: auto-recover the WAHA session on outbound degradation ──
+// Two triggers (both symptoms of the same Baileys-socket instability):
+//   1) a BURST of sendText failures (timeouts/retries-exhausted) in 60s — hard
+//      failures, message dropped on that path (the "retries exhausted" symptom);
+//   2) ack-flow STALL (no server-ack >30min while actively sending) — the silent
+//      "18h-late" symptom.
+// On trigger (outside cooldown) it restarts the WAHA session (re-establishes the
+// socket), which is the proven recovery. Cooldown caps it to ~4/hour so a truly
+// unrecoverable state (e.g. account banned) can't become a restart storm.
+const WA_WATCHDOG = String(process.env.WA_WATCHDOG || 'on').toLowerCase() !== 'off';
+const WA_WATCHDOG_FAIL_BURST = Number(process.env.WA_WATCHDOG_FAIL_BURST || 5); // sendText failures within 60s
+const WA_WATCHDOG_COOLDOWN_MS = Number(process.env.WA_WATCHDOG_COOLDOWN_MS || 900000); // 15 min between recoveries
+const sendFailTimes = []; // epoch ms of recent WAHA send failures (trimmed to 5 min)
+let lastWahaRecoverAt = 0;
+let wahaRecoverCount = 0;
+let wahaRecoverInFlight = false;
+
+function failsWithin(ms) {
+  const cutoff = Date.now() - ms;
+  return sendFailTimes.filter((t) => t >= cutoff).length;
+}
+
+// Restart the WAHA session to re-establish the Baileys socket. Tries the
+// resource-style /restart first, falls back to /stop + /start. Returns a result
+// object; never throws. `force` bypasses the cooldown (manual trigger).
+async function wahaRecoverSession(reason, force = false) {
+  const now = Date.now();
+  if (!force && (wahaRecoverInFlight || now - lastWahaRecoverAt < WA_WATCHDOG_COOLDOWN_MS)) {
+    return { ok: false, skipped: true, reason: 'cooldown_or_inflight' };
+  }
+  wahaRecoverInFlight = true;
+  lastWahaRecoverAt = now;
+  wahaRecoverCount += 1;
+  const headers = {};
+  if (WAHA_API_KEY) headers['X-Api-Key'] = WAHA_API_KEY;
+  const base = `${WAHA_API_URL}/api/sessions/${WAHA_SESSION}`;
+  pushLog('ERROR', 'WA WATCHDOG: recovering WAHA session', {
+    reason, recoverCount: wahaRecoverCount,
+    failsIn60s: failsWithin(60000),
+    ackAgeMin: Math.round((now - lastServerAckAt) / 60000),
+    sendsSinceAck: sendsSinceServerAck
+  });
+  let result = { ok: false, reason };
+  try {
+    const r = await axios.post(`${base}/restart`, {}, { headers, timeout: 30000 });
+    result = { ok: true, method: 'restart', status: r.status };
+  } catch (err) {
+    const st = err?.response?.status;
+    pushLog('WARN', 'WA WATCHDOG: /restart failed, trying stop+start', { status: st ?? null, error: String(err?.message || err).slice(0, 120) });
+    try {
+      await axios.post(`${base}/stop`, {}, { headers, timeout: 30000 }).catch(() => {});
+      await sleep(3000);
+      const r2 = await axios.post(`${base}/start`, {}, { headers, timeout: 30000 });
+      result = { ok: true, method: 'stop+start', status: r2.status };
+    } catch (err2) {
+      result = { ok: false, method: 'stop+start', status: err2?.response?.status ?? null, error: String(err2?.message || err2).slice(0, 120) };
+    }
+  }
+  // Give the socket grace so the stall/burst detectors don't immediately re-fire
+  // while the session reconnects.
+  lastServerAckAt = Date.now();
+  sendsSinceServerAck = 0;
+  sendFailTimes.length = 0;
+  pushLog(result.ok ? 'WARN' : 'ERROR', 'WA WATCHDOG: recovery attempt done', result);
+  wahaRecoverInFlight = false;
+  return result;
+}
+
+// Called on each final (retries-exhausted) WAHA send failure. Records it and, if
+// a burst threshold is crossed, fires recovery immediately (fire-and-forget).
+function recordSendFailure() {
+  if (!WA_WATCHDOG) return;
+  const now = Date.now();
+  sendFailTimes.push(now);
+  // Retain long enough to corroborate an ack-stall over its full window (the
+  // 60s-checker calls failsWithin(WA_DELIVERY_STALL_SEC) to gate restarts),
+  // but at least 5 min for the burst check.
+  const retainMs = Math.max(300000, WA_DELIVERY_STALL_SEC * 1000);
+  while (sendFailTimes.length && sendFailTimes[0] < now - retainMs) sendFailTimes.shift();
+  if (failsWithin(60000) >= WA_WATCHDOG_FAIL_BURST && now - lastWahaRecoverAt >= WA_WATCHDOG_COOLDOWN_MS) {
+    wahaRecoverSession('send-failure-burst').catch(() => {});
+  }
+}
+
+function rawWaId(id) {
+  const s = String((id && (id._serialized || id.id || id)) || '');
+  const m = s.match(/3EB0[0-9A-Fa-f]+/) || s.match(/[0-9A-Fa-f]{20,}/);
+  return m ? m[0] : s;
+}
+
+function recordPendingDelivery(data, body, endpoint) {
+  if (!WA_DELIVERY_MONITOR || !data) return;
+  const id = data.id || (data.key && data.key.id) || data._serialized;
+  const rid = id ? rawWaId(id) : null;
+  if (WA_DELIVERY_DEBUG) pushLog('INFO', 'DBG record send', { rawId: JSON.stringify(id), rid, dataKeys: Object.keys(data || {}) });
+  if (!rid) return;
+  totalSends += 1;
+  sendsSinceServerAck += 1;
+  pendingDeliveries.set(rid, {
+    sentAt: Date.now(),
+    target: body && body.chatId,
+    kind: endpoint,
+    preview: String((body && (body.text || body.caption)) || '').slice(0, 50)
+  });
+  if (pendingDeliveries.size > 5000) {
+    const first = pendingDeliveries.keys().next().value;
+    pendingDeliveries.delete(first);
+  }
+}
+
+// Called from the webhook on a message.ack event — clears the pending delivery
+// when WhatsApp has acked it (ack>=2) and logs if it took longer than threshold.
+function handleDeliveryAck(payload) {
+  if (!WA_DELIVERY_MONITOR || !payload) return;
+  const rid = rawWaId(payload.id || payload.ackId || (payload.key && payload.key.id));
+  const ack = Number(payload.ack);
+  if (WA_DELIVERY_DEBUG) pushLog('INFO', 'DBG ack event', { payloadKeys: Object.keys(payload || {}), rawId: JSON.stringify(payload.id || payload.ackId || (payload.key && payload.key.id)), rid, ack, matched: pendingDeliveries.has(rid) });
+  // ack>=2 = reached WhatsApp servers. Any such ack, for ANY message, proves the
+  // outbound socket is alive right now, so it resets the ack-flow liveness clock.
+  if (Number.isFinite(ack) && ack >= 2) {
+    lastServerAckAt = Date.now();
+    sendsSinceServerAck = 0;
+    totalServerAcks += 1;
+    // Per-message latency (only for sends we happened to track) — this is what
+    // reveals the true latency when a stall flushes (e.g. "latencySec: 64800").
+    if (pendingDeliveries.has(rid)) {
+      const info = pendingDeliveries.get(rid);
+      pendingDeliveries.delete(rid);
+      const latencySec = Math.round((Date.now() - info.sentAt) / 1000);
+      if (latencySec > WA_DELIVERY_STUCK_SEC) {
+        pushLog('WARN', 'WA delivery was slow (finally acked)', {
+          target: info.target, latencySec, kind: info.kind, preview: info.preview
+        });
+      }
+    }
+  }
+}
+
+async function wahaApiSend(endpoint, body, timeoutMs = 30000) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (WAHA_API_KEY) headers['X-Api-Key'] = WAHA_API_KEY;
+  const attempts = WAHA_SEND_RETRIES + 1;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const resp = await axios.post(
+        `${WAHA_API_URL}/api/${endpoint}`,
+        { session: WAHA_SESSION, ...body },
+        { headers, timeout: timeoutMs }
+      );
+      recordPendingDelivery(resp.data, body, endpoint);
+      return resp.data;
+    } catch (err) {
+      lastErr = err;
+      const st = err?.response?.status;
+      // Retry transient failures only: timeout, dropped connection, 5xx, 429.
+      // A Baileys "not-acceptable" surfaces as HTTP 500 and is usually transient.
+      const transient =
+        err?.code === 'ECONNABORTED' ||
+        err?.code === 'ECONNRESET' ||
+        err?.code === 'ECONNREFUSED' ||
+        /timeout|socket hang up/i.test(String(err?.message || ''));
+      const retriable = transient || st === 429 || (st >= 500 && st <= 599);
+      if (attempt < attempts && retriable) {
+        // Transient failure — retry silently; only a final (exhausted) failure is logged.
+        await sleep(WAHA_SEND_RETRY_DELAY_MS);
+        continue;
+      }
+      break;
+    }
+  }
+  pushLog('ERROR', 'WAHA send failed (retries exhausted)', {
+    endpoint,
+    attempts,
+    status: lastErr?.response?.status ?? null,
+    error: String(lastErr?.message || lastErr).slice(0, 160)
+  });
+  recordSendFailure();
+  throw lastErr || new Error('WAHA send failed after retries');
+}
+
+// --- Content-level forward dedup (hub fan-in guard) ---------------------------
+// The same intercept is often posted in several source groups (e.g. ОЧЕРЕТ/WA +
+// Лісництво/Signal) and many flows fan into one hub chat (Перехоплення 63), so the
+// hub receives identical copies from independent sources. There is no source-side
+// way to know they are the same, so we dedup on the OUTPUT: skip a send when the
+// same (target + normalized text) was already sent within WA_DEDUP_WINDOW_MS.
+// Modes: off (disabled) | shadow (log only, still sends) | active (actually skips).
+const WA_DEDUP_MODE = String(process.env.WA_DEDUP_MODE || 'shadow').toLowerCase();
+const WA_DEDUP_WINDOW_MS = Number(process.env.WA_DEDUP_WINDOW_MS || 240000); // 4 min
+const recentForwards = new Map(); // `${target}\n${hash}` -> last-seen ts
+
+// Normalize so copies from different sources collapse: drop separator/signature
+// lines (runs of 3+ dashes, e.g. "----- 120 ОБр ТрО -----"), collapse whitespace.
+function dedupKeyText(text) {
+  return String(text || '')
+    .split('\n')
+    .filter((ln) => !/-{3,}/.test(ln))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function dedupHash(s) {
+  let h = 0;
+  for (let i = 0; i < s.length; i += 1) h = (h * 31 + s.charCodeAt(i)) | 0;
+  return h.toString(36);
+}
+
+// Records this (target,text) and returns true if an identical one was sent within
+// the window. Empty/short content is never deduped (nothing meaningful to match).
+function isDuplicateForward(target, text) {
+  if (WA_DEDUP_MODE === 'off') return false;
+  const norm = dedupKeyText(text);
+  if (norm.length < 12) return false;
+  const key = `${target}\n${dedupHash(norm)}`;
+  const now = Date.now();
+  const prev = recentForwards.get(key);
+  recentForwards.set(key, now);
+  if (recentForwards.size > 5000) {
+    for (const [k, ts] of recentForwards) {
+      if (now - ts > WA_DEDUP_WINDOW_MS) recentForwards.delete(k);
+    }
+  }
+  return prev != null && now - prev < WA_DEDUP_WINDOW_MS;
+}
+
+// --- Intercept dedup by (frequency + content-time) ---------------------------
+// Format-independent: the SAME intercept re-posted later from another source
+// (ВУХО re-post, slow Каменярі copy) differs in wording/emoji, so the text hash
+// above misses it — but it carries the SAME freq and the SAME time-in-text. Key
+// on (target, freq, content-time) over a long window → any later copy of an
+// already-published intercept is dropped, regardless of source/format. The fresh
+// twin was published on time, so nothing is lost.
+const WA_FREQDEDUP_MODE = String(process.env.WA_FREQDEDUP_MODE || 'shadow').toLowerCase();
+const WA_FREQDEDUP_WINDOW_MS = Number(process.env.WA_FREQDEDUP_WINDOW_MS || 7200000); // 2h
+const recentIntercepts = new Map(); // `${target}\n${freq}\n${contentTs}` -> last-seen ts
+
+// Content time from the first line; handles "DD.MM.YYYY, HH:MM:SS" and the range
+// "DD.MM.YYYY HH:MM:SS - HH:MM:SS" (takes the start). Kyiv (UTC+3) -> UTC epoch.
+function interceptContentTs(text) {
+  const first = String(text || '').split('\n')[0];
+  const m = first.match(/(\d{2})\.(\d{2})\.(\d{4})[,\s]+(\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) return null;
+  return kyivWallToUtcMs(Number(m[3]), Number(m[2]), Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6] || 0));
+}
+
+// Frequency token from one of the first lines (145.8300, 157.525). Trailing zeros
+// normalized so "145.830" and "145.8300" collapse to one key.
+function interceptFreq(text) {
+  const lines = String(text || '').split('\n');
+  for (let i = 1; i < Math.min(lines.length, 4); i += 1) {
+    const m = lines[i].trim().match(/^(\d{2,3}\.\d{1,4})\b/);
+    if (m) {
+      const n = parseFloat(m[1]);
+      if (Number.isFinite(n)) return String(n);
+    }
+  }
+  return null;
+}
+
+function interceptDedupKey(target, text) {
+  const ts = interceptContentTs(text);
+  if (ts == null) return null;
+  const freq = interceptFreq(text);
+  if (!freq) return null;
+  return `${target}\n${freq}\n${ts}`;
+}
+
+// Returns true when the caller should SKIP sending (active mode + duplicate).
+function guardForwardDuplicate(target, content, kind) {
+  // 1) Intercept dedup by (freq + content-time) — catches re-posts across formats.
+  if (WA_FREQDEDUP_MODE !== 'off') {
+    const ikey = interceptDedupKey(target, content);
+    if (ikey) {
+      const now = Date.now();
+      const prev = recentIntercepts.get(ikey);
+      recentIntercepts.set(ikey, now);
+      if (recentIntercepts.size > 8000) {
+        for (const [k, ts] of recentIntercepts) {
+          if (now - ts > WA_FREQDEDUP_WINDOW_MS) recentIntercepts.delete(k);
+        }
+      }
+      if (prev != null && now - prev < WA_FREQDEDUP_WINDOW_MS) {
+        const info = {
+          targetChat: target, kind,
+          key: ikey.split('\n').slice(1).join(' '),
+          firstSeenAgoMin: Math.round((now - prev) / 60000)
+        };
+        if (WA_FREQDEDUP_MODE === 'active') {
+          noteIgnored('wa_dup_intercept');
+          pushLog('INFO', 'Forward skipped: duplicate intercept (freq+time)', info);
+          return true;
+        }
+        pushLog('INFO', 'Intercept DUP (shadow, would skip freq+time)', info);
+      }
+    }
+  }
+  // 2) Text-hash dedup (always runs; also covers non-intercept messages).
+  if (!isDuplicateForward(target, content)) return false;
+  if (WA_DEDUP_MODE === 'active') {
+    noteIgnored('wa_dup_content');
+    pushLog('INFO', 'Forward skipped: duplicate content', {
+      targetChat: target, kind, windowMs: WA_DEDUP_WINDOW_MS
+    });
+    return true;
+  }
+  pushLog('INFO', 'Forward DUP (shadow, would skip)', { targetChat: target, kind });
+  return false;
+}
+
+// --- Stale-replay guard (WAHA history re-delivery on reconnect) --------------
+// WAHA NOWEB (Baileys) can re-emit OLD messages on reconnect/resync. The id
+// dedup (waSeenMessageIds) misses them once their ids age out of its 8000 cap,
+// so yesterday's intercepts get re-published into live combat groups. A real
+// delayed forward still has a recent WA send-timestamp; only a history replay is
+// old — so drop messages whose WA send time is older than the threshold.
+// Modes: off | shadow (log only, still forwards) | active (drops).
+const WA_STALE_MODE = String(process.env.WA_STALE_MODE || 'shadow').toLowerCase();
+const WA_STALE_MAX_SEC = Number(process.env.WA_STALE_MAX_SEC || 900); // 15 min
+
+// Returns true when the caller should SKIP (active mode + stale). In shadow it
+// only logs. Logs BOTH the WA-send age and the content-timestamp age so the next
+// flood tells us the mechanism (reconnect replay = old wa_age) vs a source
+// re-post of old text (recent wa_age, old content_age).
+function isStaleWaMessage(m) {
+  if (WA_STALE_MODE === 'off') return false;
+  const ts = Number(m.timestamp);
+  if (!Number.isFinite(ts) || ts <= 0) return false; // no reliable send time → never drop
+  const waAgeSec = Math.round(Date.now() / 1000 - ts);
+  if (waAgeSec <= WA_STALE_MAX_SEC) return false;
+  const contentTs = parseMessageTimestamp(m.rawText);
+  const contentAgeSec = contentTs ? Math.round((Date.now() - contentTs) / 1000) : null;
+  const info = {
+    chatId: m.chatId,
+    fromMe: m.fromMe,
+    waAgeSec,
+    contentAgeSec,
+    thresholdSec: WA_STALE_MAX_SEC,
+    preview: String(m.rawText || '').slice(0, 80)
+  };
+  if (WA_STALE_MODE === 'active') {
+    noteIgnored('wa_stale');
+    pushLog('WARN', 'WA stale message dropped (history replay)', info);
+    return true;
+  }
+  pushLog('WARN', 'WA stale (shadow, would drop)', info);
+  return false;
+}
+
 async function sendWithRateLimit(chatId, text) {
+  if (guardForwardDuplicate(chatId, text, 'text')) return;
+
   const waitMs = Math.max(0, SEND_DELAY_MS - (Date.now() - lastSendTs));
   if (waitMs > 0) {
     await sleep(waitMs);
   }
 
-  // client.sendMessage uses getChat({getAsModel:false}) internally — avoids model
-  // serialization that throws error 'r' for some groups via getChatById.
-  await client.sendMessage(chatId, text);
+  if (WA_SEND_VIA_WAHA) {
+    await wahaApiSend('sendText', { chatId, text });
+  } else {
+    // client.sendMessage uses getChat({getAsModel:false}) internally — avoids model
+    // serialization that throws error 'r' for some groups via getChatById.
+    await client.sendMessage(chatId, text);
+  }
 
   lastSendTs = Date.now();
   state.lastSendAt = nowIso();
@@ -2706,14 +3207,35 @@ async function sendWithRateLimit(chatId, text) {
 
   pushLog('INFO', 'Forward sent', {
     targetChat: chatId,
-    length: text.length
+    length: text.length,
+    engine: WA_SEND_VIA_WAHA ? 'waha' : 'webjs'
   });
 }
 
 async function sendMediaWithRateLimit(chatId, mimetype, data, filename, caption) {
+  if (guardForwardDuplicate(chatId, caption, 'media')) return;
+
   const waitMs = Math.max(0, SEND_DELAY_MS - (Date.now() - lastSendTs));
   if (waitMs > 0) {
     await sleep(waitMs);
+  }
+
+  if (WA_SEND_VIA_WAHA) {
+    // WAHA: images via /sendImage, everything else via /sendFile. `data` is
+    // base64 (same as webjs MessageMedia). No Chromium → no 60s hang.
+    const isImage = String(mimetype || '').startsWith('image/');
+    const file = { mimetype, filename: filename || (isImage ? 'image' : 'file'), data };
+    await wahaApiSend(
+      isImage ? 'sendImage' : 'sendFile',
+      { chatId, file, caption: caption || undefined },
+      WA_MEDIA_SEND_TIMEOUT_MS
+    );
+    lastSendTs = Date.now();
+    state.lastSendAt = nowIso();
+    state.counters.sent += 1;
+    state.counters.waSent += 1;
+    pushLog('INFO', 'Forward sent (media)', { targetChat: chatId, mimetype, engine: 'waha' });
+    return;
   }
 
   const media = new MessageMedia(mimetype, data, filename || undefined);
@@ -2759,7 +3281,38 @@ async function sendMediaWithRateLimit(chatId, mimetype, data, filename, caption)
  * after Meta's protocol change (2026-07). Goes directly to DownloadManager
  * using raw fields from msg._data, bypassing Store.Msg and the broken resolver.
  */
+// Download media from WAHA (NOWEB) for the `waha` engine. The webhook payload
+// carries media={url,mimetype,filename}; the url uses the container's internal
+// base, so fetch via WAHA_API_URL + that path, with the API key. Returns the
+// same shape as downloadMediaSafe ({data(base64), mimetype, filename}).
+async function wahaDownloadMedia(media) {
+  if (!media || !media.url) return null;
+  let p;
+  try { p = new URL(media.url).pathname; } catch { p = String(media.url); }
+  const headers = {};
+  if (WAHA_API_KEY) headers['X-Api-Key'] = WAHA_API_KEY;
+  const resp = await axios.get(`${WAHA_API_URL}${p}`, {
+    headers,
+    responseType: 'arraybuffer',
+    timeout: WA_MEDIA_SEND_TIMEOUT_MS
+  });
+  return {
+    data: Buffer.from(resp.data).toString('base64'),
+    mimetype: media.mimetype || resp.headers['content-type'] || 'application/octet-stream',
+    filename: media.filename || null
+  };
+}
+
 async function downloadMediaSafe(msg) {
+  // `waha` engine: media comes from WAHA (msg._waha.media), not webjs internals.
+  if (msg._waha) {
+    try {
+      return await wahaDownloadMedia(msg._waha.media);
+    } catch (err) {
+      pushLog('WARN', 'downloadMediaSafe: WAHA media download failed', { error: err.message });
+      return null;
+    }
+  }
   const d = msg._data || {};
   if (!d.directPath || !d.mediaKey) return null;
 
@@ -2862,6 +3415,31 @@ async function downloadMediaSafe(msg) {
  * so existing call sites need only swap client.getChats() -> getChatsSafe().
  */
 async function getChatsSafe() {
+  // WAHA mode: webjs/pupPage is unavailable (client is null), so list WhatsApp
+  // GROUPS from WAHA instead. Without this, the panel's chat picker serves a
+  // stale pre-cutover cache and newly-created WA groups never appear.
+  if (WA_ENGINE === 'waha' || !client) {
+    const resp = await axios.get(`${WAHA_API_URL}/api/${WAHA_SESSION}/groups`, {
+      headers: WAHA_API_KEY ? { 'X-Api-Key': WAHA_API_KEY } : {},
+      params: { limit: 1000 },
+      timeout: 20000
+    });
+    // WAHA may return an array, {groups:[...]}, or a dict keyed by group id
+    // ({ "120...@g.us": {...}, ... }) — handle all three.
+    const data = resp.data;
+    const groups = Array.isArray(data)
+      ? data
+      : (Array.isArray(data && data.groups)
+        ? data.groups
+        : (data && typeof data === 'object' ? Object.values(data) : []));
+    return groups
+      .map((g) => {
+        const serialized = String((g && g.id && (g.id._serialized || g.id)) || '').trim();
+        const name = String((g && (g.subject || g.name || (g.groupMetadata && g.groupMetadata.subject))) || '').trim();
+        return { id: { _serialized: serialized, user: serialized.split('@')[0] }, name };
+      })
+      .filter((c) => c.id._serialized);
+  }
   const raw = await client.pupPage.evaluate(() => {
     const out = [];
     // The Eonus21 fork (v1.34.8) and current WhatsApp Web keep chats in the
@@ -2988,11 +3566,224 @@ async function forwardWaToSignal(flow, msg) {
   bumpFlowStat(flow.id, 'sent');
 }
 
+async function handleWaFlow(flow, msg, chatId, rawText) {
+      if (flow.paused === true) {
+        noteIgnored('wa_paused');
+        pushLog('INFO', 'Автоматизація на паузі', {
+          flowId: flow.id,
+          name: flow.name
+        });
+        return;
+      }
+
+      if (!passesFlowContentFilters(flow, rawText)) {
+        noteIgnored('wa_filter_miss');
+        pushLog('INFO', 'Пропуск: не пройшли фільтри ключових слів / частот', {
+          flowId: flow.id,
+          name: flow.name
+        });
+        return;
+      }
+
+      state.counters.accepted += 1;
+      bumpFlowStat(flow.id, 'matched');
+
+      const waSentAtMs = (msg.timestamp || Math.floor(Date.now() / 1000)) * 1000;
+      processDelayMeterAddon(flow, rawText, waSentAtMs);
+      processMissingMessagesAddon(flow);
+
+      const allowSend = rawText.startsWith(SEND_PREFIX);
+      const normalizedText = stripPrefix(rawText, SEND_PREFIX);
+
+      pushLog('INFO', 'Source message accepted', {
+        flowId: flow.id,
+        flowName: flow.name,
+        direction: flow.direction,
+        sourcePlatform: inferPlatforms(flow).sourcePlatform,
+        targetPlatform: inferPlatforms(flow).targetPlatform,
+        chatId,
+        fromMe: msg.fromMe,
+        allowSend,
+        startsWithPrefix: allowSend,
+        hasMedia: Boolean(msg.hasMedia),
+        textPreview: normalizedText.slice(0, 120),
+        messageId: msg.id?._serialized || null
+      });
+
+      const rCode = routeCode(flow);
+      if (rCode === 'whatsapp_whatsapp') {
+        // Defer outside the event handler to avoid Puppeteer concurrency errors
+        // (pupPage.evaluate fails when called while WA processes its own CDP event).
+        setImmediate(() => forwardWaToWa(flow, msg).catch(err => {
+          pushLog('ERROR', 'WA→WA відправка провалена', { error: err.message, stack: err.stack });
+          bumpFlowStat(flow.id, 'errors');
+        }));
+        return;
+      }
+
+      if (rCode === 'whatsapp_signal') {
+        // Same deferral — msg.downloadMedia() also uses pupPage.evaluate.
+        setImmediate(() => forwardWaToSignal(flow, msg).catch(err => {
+          pushLog('ERROR', 'WA→Signal відправка провалена', {
+            flowId: flow.id,
+            error: err.message,
+            status: err?.signalContext?.status ?? null,
+            body: err?.signalContext?.body ?? null,
+            stack: err.stack
+          });
+          bumpFlowStat(flow.id, 'errors');
+        }));
+        return;
+      }
+
+      if (!isFastapiDirection(flow)) {
+        pushLog('ERROR', 'Непідтримуваний напрямок для WA-події', {
+          flowId: flow.id,
+          direction: flow.direction
+        });
+        return;
+      }
+
+      const textForIngest = String(normalizedText).trim();
+      if (!textForIngest) {
+        if (allowSend && flow.sendAttachments && msg.hasMedia) {
+          try {
+            await forwardFlowMediaToTarget(flow, msg, '');
+          } catch (err) {
+            pushLog('ERROR', 'Медіа без тексту для інжесту', { message: err.message });
+          }
+          return;
+        }
+        pushLog('INFO', 'Пропуск FastAPI: порожній text після префікса (бекенд вимагає непорожній text)', {
+          chatId,
+          rawPreview: rawText.slice(0, 80)
+        });
+        return;
+      }
+
+      const messageId = msg.id?._serialized || `auto_${Date.now()}`;
+
+      const ingestUrl = flow.fastapiUrl || FASTAPI_URL;
+      const payload = {
+        platform: 'whatsapp',
+        chat_id: chatId,
+        chat_name: null,
+        message_id: messageId,
+        author: msg.author || msg.from || null,
+        published_at_platform: msg.timestamp
+          ? new Date(msg.timestamp * 1000).toISOString()
+          : nowIso(),
+        text: textForIngest,
+        allow_send: allowSend,
+        flow_id: flow.id,
+        flow_name: flow.name
+      };
+
+      let apiResult;
+      try {
+        apiResult = await postToFastAPI(payload, ingestUrl);
+      } catch (err) {
+        const ax = err.response;
+        pushLog('ERROR', 'FastAPI POST failed', {
+          message: err.message,
+          status: ax?.status,
+          body: ax?.data ?? null
+        });
+        return;
+      }
+      const actions = Array.isArray(apiResult?.actions) ? apiResult.actions : [];
+
+      pushLog('INFO', 'FastAPI POST success', {
+        flowId: flow.id,
+        allowSend,
+        actionsCount: actions.length
+      });
+
+      if (!allowSend) {
+        pushLog('INFO', 'Forward skipped: allowSend=false');
+        return;
+      }
+
+      const targetChat = flow.targetChatId || TARGET_CHAT;
+      if (!targetChat) {
+        pushLog('ERROR', 'Немає цільового чату для відповідей (targetChatId / TARGET_CHAT)');
+        return;
+      }
+
+      if (actions.length === 0) {
+        if (flow.sendAttachments && msg.hasMedia) {
+          try {
+            await forwardFlowMediaToTarget(flow, msg, textForIngest);
+          } catch (err) {
+            pushLog('ERROR', 'Пересилання медіа без actions', { message: err.message });
+          }
+          return;
+        }
+        pushLog('ERROR', 'Forward skipped: backend returned 0 actions');
+        return;
+      }
+
+      for (const action of actions) {
+        if (action?.type !== 'send_message') {
+          pushLog('INFO', 'Action ignored: unsupported type', { type: action?.type || null });
+          continue;
+        }
+
+        const text = String(action?.text || '').trim();
+        if (!text) {
+          pushLog('INFO', 'Action ignored: empty text');
+          continue;
+        }
+
+        await sendWithRateLimit(targetChat, text);
+      }
+
+      if (flow.sendAttachments && msg.hasMedia) {
+        try {
+          await forwardFlowMediaToTarget(flow, msg, textForIngest);
+        } catch (err) {
+          pushLog('ERROR', 'Додаткове медіа після actions', { message: err.message });
+        }
+      }
+}
+
 async function postToFastAPI(payload, url = FASTAPI_URL) {
-  const response = await axios.post(url, payload, { timeout: 30000 });
-  state.lastPostAt = nowIso();
-  state.counters.posted += 1;
-  return response.data;
+  const attempts = FASTAPI_RETRIES + 1;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const response = await axios.post(url, payload, { timeout: 30000 });
+      state.lastPostAt = nowIso();
+      state.counters.posted += 1;
+      if (attempt > 1) {
+        pushLog('INFO', 'FastAPI POST succeeded on retry', { attempt });
+      }
+      return response.data;
+    } catch (err) {
+      lastErr = err;
+      const st = err?.response?.status;
+      // Retry transient failures only: timeout, dropped connection, 5xx, 429.
+      // A 4xx (e.g. 400/422 bad payload) won't improve on retry, so fail fast.
+      const transient =
+        err?.code === 'ECONNABORTED' ||
+        err?.code === 'ECONNRESET' ||
+        err?.code === 'ECONNREFUSED' ||
+        /timeout|socket hang up/i.test(String(err?.message || ''));
+      const retriable = transient || st === 429 || (st >= 500 && st <= 599);
+      if (attempt < attempts && retriable) {
+        pushLog('WARN', 'FastAPI POST failed, retrying', {
+          attempt,
+          nextAttempt: attempt + 1,
+          status: st ?? null,
+          error: String(err?.message || err).slice(0, 160)
+        });
+        await sleep(FASTAPI_RETRY_DELAY_MS);
+        continue;
+      }
+      break;
+    }
+  }
+  throw lastErr || new Error('FastAPI POST failed after retries');
 }
 
 async function processSignalIncomingMessage(message) {
@@ -3174,7 +3965,7 @@ async function processSignalIncomingMessage(message) {
       });
       return;
     }
-    if (!client || !state.ready) {
+    if (!WA_SEND_VIA_WAHA && (!client || !state.ready)) {
       pushLog('ERROR', 'Signal→WA: клієнт WhatsApp не готовий', { flowId: flow.id });
       return;
     }
@@ -3262,7 +4053,7 @@ async function processSignalIncomingMessage(message) {
     if (actions.length === 0) return;
     const targetChat = flow.targetChatId || TARGET_CHAT;
     if (!targetChat) return;
-    if (!client || !state.ready) {
+    if (!WA_SEND_VIA_WAHA && (!client || !state.ready)) {
       pushLog('ERROR', 'Signal→FastAPI actions: клієнт WhatsApp не готовий', { flowId: flow.id });
       return;
     }
@@ -3414,11 +4205,49 @@ function saveSignalSeenIds() {
   }
 }
 
+// --- WhatsApp receive dedup (webjs resync protection) ---
+// WhatsApp Web (webjs) can RESYNC and re-fire 'message_create' for messages
+// processed earlier — especially in hybrid, when the WAHA linked-device on the
+// same number reconnects and disturbs the shared multi-device state — which
+// re-forwards a backlog of STALE intercepts into live groups. Remember the WA
+// message ids already forwarded (persisted, so a restart can't flood either)
+// and skip repeats, mirroring the Signal overlap dedup.
+const waSeenMessageIds = new Set();
+let waSeenLastSaveTs = 0;
+
+function loadWaSeenIds() {
+  try {
+    if (!fs.existsSync(WA_SEEN_IDS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(WA_SEEN_IDS_FILE, 'utf8'));
+    if (Array.isArray(raw.ids)) {
+      for (const id of raw.ids) waSeenMessageIds.add(String(id));
+      pushLog('INFO', 'WA seen IDs loaded from disk', { count: waSeenMessageIds.size });
+    }
+  } catch (e) {
+    pushLog('WARN', 'Could not load WA seen IDs from disk', { error: e.message });
+  }
+}
+
+function saveWaSeenIds() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(
+      WA_SEEN_IDS_FILE,
+      JSON.stringify({ ids: Array.from(waSeenMessageIds), savedAt: Date.now() }),
+      'utf8'
+    );
+    waSeenLastSaveTs = Date.now();
+  } catch (e) {
+    pushLog('WARN', 'Could not save WA seen IDs to disk', { error: e.message });
+  }
+}
+
 function startSignalWorker() {
   if (!SIGNAL_API_URL || signalPollTimer) return;
   // Завантажуємо збережені seen-IDs ДО першого poll, щоб при рестарті бота
   // overlap-буфер bridge не призводив до повторного надсилання вже оброблених повідомлень.
   loadSignalSeenIds();
+  loadWaSeenIds();
   state.signal.running = true;
   // Reset linked to null so the UI shows "checking" immediately on restart.
   state.signal.linked = null;
@@ -3447,7 +4276,9 @@ async function forwardFlowMediaToTarget(flow, msg, caption) {
     return;
   }
   if (!flow.sendAttachments || !msg.hasMedia) return;
-  const dl = await msg.downloadMedia();
+  // webjs uses the Message.downloadMedia() method; the `waha` engine has no such
+  // method on its normalized msg — download from WAHA via downloadMediaSafe.
+  const dl = msg._waha ? await downloadMediaSafe(msg) : await msg.downloadMedia();
   if (!dl || !dl.data) return;
   await sendMediaWithRateLimit(
     targetChat,
@@ -3609,6 +4440,23 @@ function attachClientEvents(instance) {
         }];
       }
 
+      // Dedup: skip WA messages already forwarded. webjs can RESYNC and re-fire
+      // message_create for a backlog of old intercepts (see loadWaSeenIds) —
+      // without this, a resync re-floods live groups with stale messages.
+      const waMsgId = msg.id?._serialized || null;
+      if (waMsgId) {
+        if (waSeenMessageIds.has(waMsgId)) {
+          noteIgnored('wa_dup_resync');
+          return;
+        }
+        waSeenMessageIds.add(waMsgId);
+        if (waSeenMessageIds.size > 8000) {
+          const first = waSeenMessageIds.values().next().value;
+          waSeenMessageIds.delete(first);
+        }
+        if (Date.now() - waSeenLastSaveTs > 5000) saveWaSeenIds();
+      }
+
       // KPI statistics count only messages that match configured source chats.
       state.counters.received += 1;
       state.counters.waReceived += 1;
@@ -3616,186 +4464,7 @@ function attachClientEvents(instance) {
       // якщо WA ready, але fromMe:false давно не надходили — клієнт надсилає, але не приймає.
       if (!msg.fromMe) state.waLastIncomingAt = nowIso();
 
-      await Promise.all(matchedWaFlows.map(async (flow) => {
-      if (flow.paused === true) {
-        noteIgnored('wa_paused');
-        pushLog('INFO', 'Автоматизація на паузі', {
-          flowId: flow.id,
-          name: flow.name
-        });
-        return;
-      }
-
-      if (!passesFlowContentFilters(flow, rawText)) {
-        noteIgnored('wa_filter_miss');
-        pushLog('INFO', 'Пропуск: не пройшли фільтри ключових слів / частот', {
-          flowId: flow.id,
-          name: flow.name
-        });
-        return;
-      }
-
-      state.counters.accepted += 1;
-      bumpFlowStat(flow.id, 'matched');
-
-      const waSentAtMs = (msg.timestamp || Math.floor(Date.now() / 1000)) * 1000;
-      processDelayMeterAddon(flow, rawText, waSentAtMs);
-      processMissingMessagesAddon(flow);
-
-      const allowSend = rawText.startsWith(SEND_PREFIX);
-      const normalizedText = stripPrefix(rawText, SEND_PREFIX);
-
-      pushLog('INFO', 'Source message accepted', {
-        flowId: flow.id,
-        flowName: flow.name,
-        direction: flow.direction,
-        sourcePlatform: inferPlatforms(flow).sourcePlatform,
-        targetPlatform: inferPlatforms(flow).targetPlatform,
-        chatId,
-        fromMe: msg.fromMe,
-        allowSend,
-        startsWithPrefix: allowSend,
-        hasMedia: Boolean(msg.hasMedia),
-        textPreview: normalizedText.slice(0, 120),
-        messageId: msg.id?._serialized || null
-      });
-
-      const rCode = routeCode(flow);
-      if (rCode === 'whatsapp_whatsapp') {
-        // Defer outside the event handler to avoid Puppeteer concurrency errors
-        // (pupPage.evaluate fails when called while WA processes its own CDP event).
-        setImmediate(() => forwardWaToWa(flow, msg).catch(err => {
-          pushLog('ERROR', 'WA→WA відправка провалена', { error: err.message, stack: err.stack });
-          bumpFlowStat(flow.id, 'errors');
-        }));
-        return;
-      }
-
-      if (rCode === 'whatsapp_signal') {
-        // Same deferral — msg.downloadMedia() also uses pupPage.evaluate.
-        setImmediate(() => forwardWaToSignal(flow, msg).catch(err => {
-          pushLog('ERROR', 'WA→Signal відправка провалена', {
-            flowId: flow.id,
-            error: err.message,
-            status: err?.signalContext?.status ?? null,
-            body: err?.signalContext?.body ?? null,
-            stack: err.stack
-          });
-          bumpFlowStat(flow.id, 'errors');
-        }));
-        return;
-      }
-
-      if (!isFastapiDirection(flow)) {
-        pushLog('ERROR', 'Непідтримуваний напрямок для WA-події', {
-          flowId: flow.id,
-          direction: flow.direction
-        });
-        return;
-      }
-
-      const textForIngest = String(normalizedText).trim();
-      if (!textForIngest) {
-        if (allowSend && flow.sendAttachments && msg.hasMedia) {
-          try {
-            await forwardFlowMediaToTarget(flow, msg, '');
-          } catch (err) {
-            pushLog('ERROR', 'Медіа без тексту для інжесту', { message: err.message });
-          }
-          return;
-        }
-        pushLog('INFO', 'Пропуск FastAPI: порожній text після префікса (бекенд вимагає непорожній text)', {
-          chatId,
-          rawPreview: rawText.slice(0, 80)
-        });
-        return;
-      }
-
-      const messageId = msg.id?._serialized || `auto_${Date.now()}`;
-
-      const ingestUrl = flow.fastapiUrl || FASTAPI_URL;
-      const payload = {
-        platform: 'whatsapp',
-        chat_id: chatId,
-        chat_name: null,
-        message_id: messageId,
-        author: msg.author || msg.from || null,
-        published_at_platform: msg.timestamp
-          ? new Date(msg.timestamp * 1000).toISOString()
-          : nowIso(),
-        text: textForIngest,
-        allow_send: allowSend,
-        flow_id: flow.id,
-        flow_name: flow.name
-      };
-
-      let apiResult;
-      try {
-        apiResult = await postToFastAPI(payload, ingestUrl);
-      } catch (err) {
-        const ax = err.response;
-        pushLog('ERROR', 'FastAPI POST failed', {
-          message: err.message,
-          status: ax?.status,
-          body: ax?.data ?? null
-        });
-        return;
-      }
-      const actions = Array.isArray(apiResult?.actions) ? apiResult.actions : [];
-
-      pushLog('INFO', 'FastAPI POST success', {
-        flowId: flow.id,
-        allowSend,
-        actionsCount: actions.length
-      });
-
-      if (!allowSend) {
-        pushLog('INFO', 'Forward skipped: allowSend=false');
-        return;
-      }
-
-      const targetChat = flow.targetChatId || TARGET_CHAT;
-      if (!targetChat) {
-        pushLog('ERROR', 'Немає цільового чату для відповідей (targetChatId / TARGET_CHAT)');
-        return;
-      }
-
-      if (actions.length === 0) {
-        if (flow.sendAttachments && msg.hasMedia) {
-          try {
-            await forwardFlowMediaToTarget(flow, msg, textForIngest);
-          } catch (err) {
-            pushLog('ERROR', 'Пересилання медіа без actions', { message: err.message });
-          }
-          return;
-        }
-        pushLog('ERROR', 'Forward skipped: backend returned 0 actions');
-        return;
-      }
-
-      for (const action of actions) {
-        if (action?.type !== 'send_message') {
-          pushLog('INFO', 'Action ignored: unsupported type', { type: action?.type || null });
-          continue;
-        }
-
-        const text = String(action?.text || '').trim();
-        if (!text) {
-          pushLog('INFO', 'Action ignored: empty text');
-          continue;
-        }
-
-        await sendWithRateLimit(targetChat, text);
-      }
-
-      if (flow.sendAttachments && msg.hasMedia) {
-        try {
-          await forwardFlowMediaToTarget(flow, msg, textForIngest);
-        } catch (err) {
-          pushLog('ERROR', 'Додаткове медіа після actions', { message: err.message });
-        }
-      }
-      })); // end Promise.all matchedWaFlows
+      await Promise.all(matchedWaFlows.map((flow) => handleWaFlow(flow, msg, chatId, rawText)));
     } catch (error) {
       if (error.response) {
         pushLog('ERROR', 'message_create handler failed (HTTP)', {
@@ -3816,6 +4485,21 @@ function attachClientEvents(instance) {
 async function startBot() {
   if (client || isStarting) {
     return { ok: true, message: 'Bot already started or starting' };
+  }
+
+  if (WA_ENGINE === 'waha') {
+    // WAHA engine: WhatsApp runs via the WAHA NOWEB session (separate container),
+    // NOT an in-process Chromium. Skip webjs/puppeteer entirely — that frees the
+    // CPU core and removes the dual-device conflict. Receive is via the
+    // /api/waha/webhook, send via WAHA (WA_SEND_VIA_WAHA). Mark WA ready so the
+    // rest of the app proceeds normally.
+    client = null;
+    state.ready = true;
+    state.authenticated = true;
+    state.clientInfo = { wid: null, pushname: 'WAHA (NOWEB)', platform: 'waha' };
+    setStatus('ready', { startedAt: nowIso(), lastError: null });
+    pushLog('INFO', 'WA engine=waha: webjs NOT started (receive via webhook, send via WAHA)');
+    return { ok: true, message: 'WAHA engine active (webjs skipped)' };
   }
 
   isStarting = true;
@@ -4189,7 +4873,7 @@ app.post('/api/push/send', async (req, res) => {
       state.counters.signalSent = (state.counters.signalSent || 0) + 1;
     } else {
       // WhatsApp
-      if (!client || state.status !== 'ready') {
+      if (!WA_SEND_VIA_WAHA && (!client || state.status !== 'ready')) {
         return res.status(503).json({ ok: false, message: 'WhatsApp client is not ready. Start the bot and complete QR login first.' });
       }
       if (imageBase64) {
@@ -4914,7 +5598,9 @@ app.get('/api/messenger-chats', async (req, res) => {
         chats = fresh;
         stats = { added, updated, total: fresh.length };
       } else {
-        if (!client || !state.ready) {
+        // In waha mode getChatsSafe() lists groups from WAHA (no webjs client),
+        // so only block the refresh when NOT on WAHA and the webjs client is down.
+        if (!WA_SEND_VIA_WAHA && (!client || !state.ready)) {
           // Cannot refresh; serve cache if any, without breaking UI.
           const out = applyOnlyGroupsToLiveChats(platform, chats, onlyGroups);
           return res.status(chats.length > 0 ? 200 : 503).json({
@@ -5124,6 +5810,17 @@ app.post('/api/admin/chat-directory/:key/set-label', (req, res) => {
   chatDirectoryStore.saveChatDirectory(directory);
   return res.json({ ok: true, chatKey: key, manualLabel: label });
 });
+
+// Manual trigger for the WAHA watchdog recovery (bypasses cooldown). Lets the
+// operator validate/force a session restart on demand. Brief reconnect blip.
+app.post('/api/admin/waha-recover', async (req, res) => {
+  try {
+    const result = await wahaRecoverSession('manual', true);
+    return res.json({ ok: result.ok, result, recoverCount: wahaRecoverCount });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: String(err?.message || err) });
+  }
+});
 // ───────────────────────────────────────────────────────────────────────────
 
 app.get('/api/flows', (req, res) => {
@@ -5216,6 +5913,146 @@ app.delete('/api/flows/:id', (req, res) => {
   writeHealth();
   broadcastEvent('state', getPublicState());
   res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// WAHA (NOWEB) migration — Phase 2 SHADOW webhook.
+// WAHA pushes WhatsApp message events here. In shadow mode we ONLY observe:
+// run the SAME flow matching as the live webjs path (flowMatchesMessage +
+// content filters — unchanged) and log what WOULD be forwarded. We never send.
+// This validates WAHA receive + group-id parity against the running
+// whatsapp-web.js transport before any cutover.
+// Auth: path is exempt from the panel cookie (panelAuthMiddleware); if
+// WAHA_WEBHOOK_SECRET is set, the X-Webhook-Token header must match.
+// ---------------------------------------------------------------------------
+const wahaShadowStats = { received: 0, matched: 0, wouldForward: 0, lastAt: null };
+
+function wahaExtractMessage(body) {
+  const event = body?.event;
+  if (event !== 'message' && event !== 'message.any') return null;
+  const p = body?.payload || {};
+  const chatId = String(p.from || '').trim();
+  if (!chatId) return null;
+  const id = typeof p.id === 'string' ? p.id : (p.id?._serialized || p.id?.id || null);
+  return {
+    event,
+    chatId,
+    rawText: String(p.body || '').trim(),
+    fromMe: Boolean(p.fromMe),
+    senderId: p.participant || p.author || p.from || null,
+    messageId: id,
+    hasMedia: Boolean(p.hasMedia),
+    timestamp: Number(p.timestamp) || null
+  };
+}
+
+app.post('/api/waha/webhook', (req, res) => {
+  // ACK immediately so WAHA never blocks/retries on our processing.
+  res.json({ ok: true });
+  try {
+    if (WAHA_WEBHOOK_SECRET) {
+      const tok = req.get('X-Webhook-Token') || '';
+      if (tok !== WAHA_WEBHOOK_SECRET) {
+        pushLogThrottled('waha_webhook_bad_secret', 10000, 'WARN', 'WAHA webhook: bad/missing secret', {});
+        return;
+      }
+    }
+    if (WA_DELIVERY_DEBUG) pushLog('INFO', 'DBG webhook event', { event: (req.body && req.body.event) });
+    // Delivery-ack events: update the delivery monitor, not the message pipeline.
+    if (String((req.body && req.body.event) || '') === 'message.ack') {
+      handleDeliveryAck((req.body && req.body.payload) || {});
+      return;
+    }
+    const m = wahaExtractMessage(req.body || {});
+    if (!m) return;
+    wahaShadowStats.received += 1;
+    wahaShadowStats.lastAt = nowIso();
+
+    if (!Array.isArray(flows) || flows.length === 0) return;
+    const routeMessage = {
+      platform: 'whatsapp',
+      chatId: m.chatId,
+      chatCandidates: [m.chatId],
+      senderId: m.senderId
+    };
+    const matched = flows.filter((f) => {
+      const pf = inferPlatforms(f);
+      if (pf.sourcePlatform !== 'whatsapp') return false;
+      return flowMatchesMessage(f, routeMessage).matched;
+    });
+    if (matched.length > 0) wahaShadowStats.matched += 1;
+
+    // --- `waha` engine: REAL dispatch via the shared handleWaFlow (not shadow).
+    // Builds a normalized msg from the webhook payload (media comes from WAHA via
+    // _waha), dedups by WA message id, then runs the SAME per-flow handler webjs
+    // uses. In any other engine we fall through to shadow (observe only).
+    if (WA_ENGINE === 'waha') {
+      const waMsgId = m.messageId;
+      if (waMsgId) {
+        if (waSeenMessageIds.has(waMsgId)) { noteIgnored('wa_dup_resync'); return; }
+        waSeenMessageIds.add(waMsgId);
+        if (waSeenMessageIds.size > 8000) {
+          const first = waSeenMessageIds.values().next().value;
+          waSeenMessageIds.delete(first);
+        }
+        if (Date.now() - waSeenLastSaveTs > 5000) saveWaSeenIds();
+      }
+      if (isStaleWaMessage(m)) return; // drop WAHA history-replay (active); shadow only logs
+      if (matched.length === 0) return;
+      state.counters.received += 1;
+      state.counters.waReceived += 1;
+      if (!m.fromMe) state.waLastIncomingAt = nowIso();
+      const media = (req.body && req.body.payload && req.body.payload.media) || null;
+      const wmsg = {
+        id: { _serialized: waMsgId },
+        body: m.rawText,
+        hasMedia: m.hasMedia,
+        fromMe: m.fromMe,
+        timestamp: m.timestamp,
+        author: m.senderId,
+        from: m.senderId,
+        _data: { type: media ? 'media' : undefined, mimetype: media ? media.mimetype : undefined },
+        _waha: { media }
+      };
+      try {
+        chatDirectoryStore.upsertChatFromMessage({
+          platform: 'whatsapp', chatId: m.chatId, chatCandidates: [m.chatId],
+          chatName: null, senderId: m.senderId, senderName: null, text: m.rawText
+        });
+      } catch (_) { /* directory upsert is best-effort */ }
+      Promise.all(matched.map((flow) =>
+        handleWaFlow(flow, wmsg, m.chatId, m.rawText).catch((err) => {
+          pushLog('ERROR', 'WAHA dispatch error', { flowId: flow.id, error: err.message });
+          bumpFlowStat(flow.id, 'errors');
+        })
+      )).catch(() => {});
+      return;
+    }
+
+    const wouldForward = matched.filter(
+      (f) => f.paused !== true && passesFlowContentFilters(f, m.rawText)
+    );
+    if (wouldForward.length > 0) wahaShadowStats.wouldForward += 1;
+
+    pushLog('INFO', 'WAHA shadow', {
+      event: m.event,
+      chatId: m.chatId,
+      fromMe: m.fromMe,
+      hasMedia: m.hasMedia,
+      messageId: m.messageId,
+      matched: matched.map((f) => ({ id: f.id, name: f.name })),
+      wouldForward: wouldForward.map((f) => ({ id: f.id, name: f.name, route: routeCode(f) })),
+      textPreview: stripPrefix(m.rawText, SEND_PREFIX).slice(0, 100),
+      note: 'SHADOW — not sending'
+    });
+  } catch (err) {
+    pushLog('ERROR', 'WAHA shadow handler error', { error: err.message });
+  }
+});
+
+// GET /api/waha/shadow-stats — quick comparison counters for shadow validation
+app.get('/api/waha/shadow-stats', (_req, res) => {
+  res.json({ ok: true, engine: WA_ENGINE, waha: wahaShadowStats });
 });
 
 app.use(express.static(PUBLIC_DIR));

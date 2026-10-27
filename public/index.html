@@ -1368,7 +1368,8 @@ docker compose -f docker-compose.signal.yml up -d</div>
 
       const raw = String(item.ts || '');
       let ts = raw.slice(11, 19);
-      if (raw) { const d = new Date(raw); if (!isNaN(d)) ts = new Date(d.getTime() + 3 * 60 * 60 * 1000).toISOString().slice(11, 19); }
+      // DST-aware Kyiv local time (UTC+2 winter / UTC+3 summer) — not a hardcoded +3.
+      if (raw) { const d = new Date(raw); if (!isNaN(d)) ts = d.toLocaleTimeString('uk-UA', { timeZone: 'Europe/Kyiv', hour12: false }); }
       const msg = String(item.message || '');
       const meta = logsVerbose && item.meta ? ' ' + JSON.stringify(item.meta) : '';
 
