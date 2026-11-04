@@ -45,6 +45,56 @@ grep -E "Signal→WA sent|WA→Signal sent|Forward sent" logs/bot.log | tail -5
 
 ---
 
+## ⚡ Швидке відновлення — драбина рівнів (0–4)
+
+Якщо бот «тупить» — піднімайся драбиною від наймʼякшого рівня. Команди виконуються **з сервера** (`ocheret-63`, user `shaen`, робоча тека `/home/shaen/Armor/SWBot`). З робочої станції додай префікс:
+`ssh -i "$HOME/.ssh/new_agent_key" shaen@100.120.93.120 '<команда>'`.
+
+**Спершу — статус:**
+```bash
+systemctl is-active swbot; curl -s http://localhost:3001/api/state | grep -oE "\"status\":\"[a-z]+\""
+```
+`active` + `ready` і свіжі `Forward sent` у логах → **нічого не роби**.
+
+### Рівень 0 — автоматично (втручання не треба)
+Watchdog сам лікує застої доставки: при 15 неотриманих відправках + 15 хв без server-ack від WhatsApp → перезапуск WAHA-сесії за ~1–2с (`WA_WATCHDOG=on`, поріг `WA_DELIVERY_STALL_SEC=900`). У логах: `WA WATCHDOG: recovering … recovery attempt done {ok:true}`.
+
+### Рівень 1 — мʼяке відновлення WAHA-сесії (доставка стала, процес бота живий)
+Перезапускає **лише** WhatsApp-сесію (~1–2с), не чіпаючи процес бота. Ендпоінт обходить cooldown:
+```bash
+curl -s -X POST http://127.0.0.1:3001/api/admin/waha-recover
+```
+Ознака потреби: у логах `WA OUTBOUND DELIVERY STALLED`, перехоплення не доходять у WhatsApp-групи.
+
+### Рівень 2 — рестарт процесу бота (бот завис: не матчить flows, панель не відповідає)
+systemd підніме за ~10–14с (`Restart=always`), перечитає `.env`. **Без sudo** (пароль недоступний):
+```bash
+pkill -f "[n]ode index.cjs"
+```
+Дужки `[n]` — щоб `pkill` не вбив власну SSH-сесію. Через ~14с перевір: `systemctl is-active swbot` → `active`.
+(Якщо саме WA завис на `status:"starting"` — є готовий `restart_wa.sh`, див. 3.1.)
+
+### Рівень 3 — рестарт контейнера WAHA (WAHA розпухла/зависла)
+Коли память WAHA росте (норма <1 GB свіжа; за добу+ може дійти до 2 GB) або сесія не відповідає. Дані NOWEB-сесії на диску — після рестарту підніметься сама (QR не треба):
+```bash
+docker restart swbot-waha
+```
+Перевір памʼять/аптайм: `docker stats --no-stream | grep swbot-waha`.
+
+### Рівень 4 — сесію втрачено / розлогінило (status `SCAN_QR_CODE` або `FAILED`)
+Потрібен **новий QR**: відкрий панель `http://100.120.93.120:3001` (через Tailscale) і відскануй QR у застосунку WhatsApp номера **+380500641672**. Рідкісний випадок; номер throttle-чутливий (історія `AccountCheckException`) — лише **один** чистий QR, без серійних спроб.
+
+**Як обрати рівень:**
+| Симптом | Рівень |
+|---|---|
+| `ready`, форварди йдуть | 0 (нічого) |
+| `WA OUTBOUND DELIVERY STALLED`, перехоплення не доходять | 1 → якщо не допомогло, 3 |
+| Панель/процес не відповідають, flows не матчаться | 2 |
+| Память WAHA велика / сесія «залипла» | 3 |
+| `qrAvailable:true` / `status:SCAN_QR_CODE`/`FAILED` | 4 (QR) |
+
+---
+
 ## 3. Типові збої → діагностика → усунення
 
 ### 3.1. WA завис на `status: "starting"` (найчастіше)

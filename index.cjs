@@ -811,6 +811,45 @@ function textMatchesFilterTokens(rawText, fieldValue) {
   return tokens.some((t) => hay.includes(String(t).toLowerCase()));
 }
 
+// Частоти: ЧИСЛОВЕ порівняння з допуском (замість підрядкового includes).
+// 153.215 і 153.2150 — одне й те саме число → збіг; хибні підрядкові збіги усунено
+// (напр. "145.8" більше НЕ ловить 145.825/145.8125 — лише 145.800 у межах допуску).
+// Токен БЕЗ десяткової крапки ("153") або нечисловий → фолбек на підрядок
+// (зберігаємо стару поведінку «фільтр за діапазоном/текстом» — напр. "153" = уся 153.x).
+// Допуск у кГц через env FREQ_FILTER_TOL_KHZ (деф. 0 = точна рівність).
+const FREQ_FILTER_TOL_KHZ = Number(process.env.FREQ_FILTER_TOL_KHZ || 0);
+const FREQ_FILTER_TOL_MHZ = Math.max(0, FREQ_FILTER_TOL_KHZ) / 1000;
+
+/** Витяг частотоподібних чисел (МГц) з тексту; діапазон 30–1000 відсікає дати/час. */
+function extractFreqNumbers(rawText) {
+  const nums = [];
+  const re = /\b\d{2,3}\.\d{1,4}\b/g;
+  const s = String(rawText || '');
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const n = parseFloat(m[0]);
+    if (Number.isFinite(n) && n >= 30 && n <= 1000) nums.push(n);
+  }
+  return nums;
+}
+
+/** Числовий матч частот із допуском; фолбек на підрядок для нечислових токенів/без крапки. */
+function freqFilterMatches(rawText, freqFieldValue) {
+  const tokens = splitFilterTokens(freqFieldValue);
+  if (tokens.length === 0) return true;
+  if (tokens.some((t) => t === '*')) return true;
+  const nums = extractFreqNumbers(rawText);
+  const hay = String(rawText || '').toLowerCase();
+  return tokens.some((t) => {
+    const tok = String(t).trim();
+    if (/^\d+\.\d+$/.test(tok)) {
+      const tn = parseFloat(tok);
+      return nums.some((n) => Math.abs(n - tn) <= FREQ_FILTER_TOL_MHZ + 1e-9);
+    }
+    return hay.includes(tok.toLowerCase());
+  });
+}
+
 function evaluateFlowContentFilters(flow, rawMessageText) {
   const k = String(flow?.keywords || '').trim();
   const f = String(flow?.frequencies || '').trim();
@@ -828,12 +867,12 @@ function evaluateFlowContentFilters(flow, rawMessageText) {
     return { passed: ok, reason: ok ? 'keywords_match' : 'keywords_miss', tokK, tokF };
   }
   if (tokK.length === 0 && tokF.length > 0) {
-    const ok = textMatchesFilterTokens(rawMessageText, f);
+    const ok = freqFilterMatches(rawMessageText, f);
     return { passed: ok, reason: ok ? 'frequencies_match' : 'frequencies_miss', tokK, tokF };
   }
   const ok =
     textMatchesFilterTokens(rawMessageText, k) ||
-    textMatchesFilterTokens(rawMessageText, f);
+    freqFilterMatches(rawMessageText, f);
   return { passed: ok, reason: ok ? 'keywords_or_frequencies_match' : 'keywords_or_frequencies_miss', tokK, tokF };
 }
 
@@ -1431,17 +1470,26 @@ function startAddonCheckers() {
             totalServerAcks,
             thresholdMin: Math.round(WA_DELIVERY_STALL_SEC / 60)
           });
-        // Watchdog: only restart when the stall is CORROBORATED by ≥1 real send
-        // failure. An uncorroborated ack gap is likely false — don't restart
-        // (an unnecessary restart risks stale-replay into live groups).
+        // Watchdog restart gating. Two failure classes stall delivery:
+        //  (a) "retries exhausted" — sendText FAILS (timeout) → failsInWindow >= 1.
+        //  (b) silent stall ("18h delay") — sendText SUCCEEDS (PENDING) but the
+        //      socket stops acking → failsInWindow stays 0. Requiring a send
+        //      failure (old logic) suppressed exactly this class (verified 2026-10-29:
+        //      acks froze ~1h, sendsSinceAck hit 74, 6 restarts suppressed as "sparsity").
+        // Discriminate sparsity from a real silent stall by DEPTH: a HARD stall is
+        // many unacked sends with ZERO acks across the whole window (ackAge > STALL_SEC
+        // already guarantees 0 acks in-window, since lastServerAckAt only moves on an
+        // ack) — sparsity would have trickled at least one ack. So restart on:
+        //   failsInWindow >= 1  OR  sendsSinceAck >= STALL_HARD_SENDS.
         // (The send-failure-BURST path still fires inline from recordSendFailure.)
         if (WA_WATCHDOG && now - lastWahaRecoverAt >= WA_WATCHDOG_COOLDOWN_MS) {
-          if (failsInWindow >= 1) {
-            wahaRecoverSession('ack-flow-stall').catch(() => {});
+          const hardStall = sendsSinceServerAck >= WA_DELIVERY_STALL_HARD_SENDS;
+          if (failsInWindow >= 1 || hardStall) {
+            wahaRecoverSession(hardStall && failsInWindow < 1 ? 'ack-flow-stall-hard' : 'ack-flow-stall').catch(() => {});
           } else {
             pushLogThrottled('wa_stall_uncorroborated', 300000, 'WARN',
-              'WA ack-stall NOT restarted (0 send failures in window — likely NOWEB ack sparsity, not a real stall)',
-              { lastAckAgoMin: Math.round(ackAgeSec / 60), sendsSinceAck: sendsSinceServerAck });
+              'WA ack-stall NOT restarted (0 send failures + under hard threshold — likely NOWEB ack sparsity, not a real stall)',
+              { lastAckAgoMin: Math.round(ackAgeSec / 60), sendsSinceAck: sendsSinceServerAck, hardThreshold: WA_DELIVERY_STALL_HARD_SENDS });
           }
         }
       }
@@ -2825,6 +2873,7 @@ const WA_DELIVERY_MONITOR = String(process.env.WA_DELIVERY_MONITOR || 'on').toLo
 const WA_DELIVERY_STUCK_SEC = Number(process.env.WA_DELIVERY_STUCK_SEC || 120); // latency log threshold (informational)
 const WA_DELIVERY_STALL_SEC = Number(process.env.WA_DELIVERY_STALL_SEC || 1800); // no server-ack this long + active sends = stall alarm
 const WA_DELIVERY_STALL_MIN_SENDS = Number(process.env.WA_DELIVERY_STALL_MIN_SENDS || 15); // need this many unacked sends to call it a stall
+const WA_DELIVERY_STALL_HARD_SENDS = Number(process.env.WA_DELIVERY_STALL_HARD_SENDS || 30); // this many unacked sends + 0 acks in window = HARD stall, restart even with 0 send-failures
 const WA_DELIVERY_DEBUG = String(process.env.WA_DELIVERY_DEBUG || '0') === '1';
 const pendingDeliveries = new Map(); // rawId -> { sentAt, target, kind, preview }
 // Aggregate ack-flow liveness (the actual stall detector):
@@ -3184,8 +3233,10 @@ function isStaleWaMessage(m) {
   return false;
 }
 
-async function sendWithRateLimit(chatId, text) {
-  if (guardForwardDuplicate(chatId, text, 'text')) return;
+async function sendWithRateLimit(chatId, text, opts = {}) {
+  // skipDedup: деякі шляхи (прямий /api/push/send) навмисно шлють ідентичний
+  // текст (напр. короткий коментар втрат) — для них контент-дедуп НЕ застосовуємо.
+  if (!opts.skipDedup && guardForwardDuplicate(chatId, text, 'text')) return false;
 
   const waitMs = Math.max(0, SEND_DELAY_MS - (Date.now() - lastSendTs));
   if (waitMs > 0) {
@@ -3210,10 +3261,11 @@ async function sendWithRateLimit(chatId, text) {
     length: text.length,
     engine: WA_SEND_VIA_WAHA ? 'waha' : 'webjs'
   });
+  return true;
 }
 
-async function sendMediaWithRateLimit(chatId, mimetype, data, filename, caption) {
-  if (guardForwardDuplicate(chatId, caption, 'media')) return;
+async function sendMediaWithRateLimit(chatId, mimetype, data, filename, caption, opts = {}) {
+  if (!opts.skipDedup && guardForwardDuplicate(chatId, caption, 'media')) return false;
 
   const waitMs = Math.max(0, SEND_DELAY_MS - (Date.now() - lastSendTs));
   if (waitMs > 0) {
@@ -3235,7 +3287,7 @@ async function sendMediaWithRateLimit(chatId, mimetype, data, filename, caption)
     state.counters.sent += 1;
     state.counters.waSent += 1;
     pushLog('INFO', 'Forward sent (media)', { targetChat: chatId, mimetype, engine: 'waha' });
-    return;
+    return true;
   }
 
   const media = new MessageMedia(mimetype, data, filename || undefined);
@@ -3263,7 +3315,7 @@ async function sendMediaWithRateLimit(chatId, mimetype, data, filename, caption)
       state.counters.sent += 1;
       state.counters.waSent += 1;
       pushLog('INFO', 'Forward sent (media)', { targetChat: chatId, mimetype, attempt });
-      return;
+      return true;
     } catch (err) {
       lastErr = err;
       lastSendTs = Date.now(); // keep rate-limit spacing even on a failed attempt
@@ -4859,6 +4911,7 @@ app.post('/api/push/send', async (req, res) => {
       return res.status(400).json({ ok: false, message: 'text or image_base64 is required' });
     }
 
+    let sent = true; // реальний статус: false лише якщо send пропущено дедупом
     if (platform === 'signal') {
       if (!SIGNAL_API_URL) {
         return res.status(503).json({ ok: false, message: 'Signal integration is not configured (SIGNAL_API_URL not set)' });
@@ -4876,16 +4929,20 @@ app.post('/api/push/send', async (req, res) => {
       if (!WA_SEND_VIA_WAHA && (!client || state.status !== 'ready')) {
         return res.status(503).json({ ok: false, message: 'WhatsApp client is not ready. Start the bot and complete QR login first.' });
       }
+      // Прямий push від ГОІ — навмисні повідомлення; виключаємо з контент-дедупу
+      // (інакше ідентичний короткий коментар втрат тихо губиться у 20-хв вікні),
+      // але рейт-ліміт SEND_DELAY_MS зберігається.
       if (imageBase64) {
-        await sendMediaWithRateLimit(chatId, 'image/png', imageBase64, 'map.png', text || undefined);
+        sent = await sendMediaWithRateLimit(chatId, 'image/png', imageBase64, 'map.png', text || undefined, { skipDedup: true });
       } else {
-        await sendWithRateLimit(chatId, text);
+        sent = await sendWithRateLimit(chatId, text, { skipDedup: true });
       }
     }
 
+    sent = sent !== false; // normalize undefined → true
     state.lastSendAt = nowIso();
-    pushLog('INFO', 'Direct push sent', { platform, chatId, hasImage: Boolean(imageBase64) });
-    res.json({ ok: true });
+    pushLog('INFO', 'Direct push sent', { platform, chatId, hasImage: Boolean(imageBase64), sent });
+    res.json({ ok: true, sent });
   } catch (error) {
     pushLog('ERROR', 'Direct push failed', { error: error.message });
     res.status(500).json({ ok: false, message: error.message });
