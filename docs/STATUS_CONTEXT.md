@@ -4,6 +4,18 @@
 
 Поточна версія збірки: **1.5** (`VERSION`, узгоджено з `package.json` **1.5.0**).
 
+## Поточний стан (2026-11-13)
+
+- **Апгрейд WAHA/GOWS 2026.8.2→2026.10.1 + volume.** ГОІ отримував 502 на пуші в групи з учасником у LID-форматі — баг whatsmeow 2026.8.2 (`failed to parse device from JID`). Перестворено контейнер `swbot-waha-gows` на 2026.10.1 з **persistent volume** `swbot-gows-sessions`→`/app/.sessions` (тепер апгрейди без QR), прибрано мертвий hook `:3099`, `--restart unless-stopped`. Зроблено QR-перелінк. Перевірено: WORKING, 0 LID-помилок, інбаунд ок. Деталі — CHANGELOG 2026-11-13. Відкат NOWEB (`swbot-waha` :3006) лишається.
+- **Фікс пікера чатів WhatsApp (GOWS).** Після переходу на GOWS пікер джерел в автоматизаціях показував 0 чатів («Не підтягнуло чати Ватсапу»): `GET /api/{session}/groups` у GOWS віддає Go-ключі `JID`/`Name`, а парсер `getChatsSafe()` читав лише NOWEB-ключі `id`/`subject`. Додано фолбеки → деплой перевірено: `/api/messenger-chats?platform=whatsapp` повертає 28 груп і з `refresh`, і без. Деталі — CHANGELOG 2026-11-13.
+- **Watchdog доповнено STARTING-stuck детекцією (13.11):** застрягла в STARTING сесія тепер ловиться (WA_STARTING_STUCK_SEC, деф. 180с) → авто-рестарт. Session-status тригер тепер покриває FAILED/SCAN_QR/STARTING-stuck.
+
+## Поточний стан (2026-11-04)
+
+- **WhatsApp-рушій: GOWS (whatsmeow), прод з 04.11 ~17:40 UTC.** Мігрували з NOWEB (хронічні застої + FAILED-сесія + витік памʼяті). Бот указує на контейнер `swbot-waha-gows` (:3016, ключ `gowsshadow`); сесія WORKING. Паритет payload'ів = drop-in, код не змінювався. NOWEB-контейнер `swbot-waha` (:3006) лишається з **зупиненою** сесією як миттєвий відкат. Деталі/відкат — CHANGELOG 2026-11-04 + памʼять `whatsmeow-migration-plan`. **НЕ видаляти** `swbot-waha-gows` (без volume → втрата сесії).
+- **Витік памʼяті NOWEB** спонукав додати `waha_mem_guard.sh` (cron :17, рестарт контейнера при >7GB) — тепер націлений на GOWS-контейнер (чи GOWS теж тече — спостерігаємо; Go, імовірно ні).
+- **Watchdog доповнено (07-08.11):** sustained send-failure тригер (10/15хв) + прямий тригер за статусом сесії (FAILED→авто-рестарт, SCAN_QR→алерт на QR). Див. CHANGELOG 2026-11-07/08.
+
 ## Поточний стан (2026-10-29)
 
 - **Watchdog: виправлено гейт застою (деплой 08:57 UTC 29.10).** Нічний застій 00:42–01:12 UTC (ack замерзли ~год, `sendsSinceAck`→74) НЕ було відновлено — гейт від 27.10 вимагав корелюючого провалу `sendText`, а мовчазний застій провалів не дає → 6 рестартів придушено, черга вивалилась батчем о ~09:36 Київ (затримка ~4.5 год). Фікс: рестарт на `failsInWindow ≥ 1` **АБО** `sendsSinceAck ≥ WA_DELIVERY_STALL_HARD_SENDS` (нова env, деф. 30). Деталі — CHANGELOG 2026-10-29. Стопгап до whatsmeow.

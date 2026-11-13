@@ -1494,6 +1494,42 @@ function startAddonCheckers() {
         }
       }
     }
+
+    // ── Session-status health (catches a FAILED / unlinked WAHA session) ──
+    // A dead session fails EVERY send (422), but at low traffic the count-based
+    // triggers (burst 5/60s, sustained 10/15min) never trip — so poll status directly.
+    // Gap found 2026-11-08: GOWS session went FAILED overnight, sends 422'd at ~1/min,
+    // watchdog stayed silent ~7min until manual fix.
+    if (WA_ENGINE === 'waha') {
+      try {
+        const sh = WAHA_API_KEY ? { 'X-Api-Key': WAHA_API_KEY } : {};
+        const sr = await axios.get(`${WAHA_API_URL}/api/sessions/${WAHA_SESSION}`, { headers: sh, timeout: 10000 });
+        const sess = sr && sr.data && sr.data.status;
+        if (sess === 'FAILED') {
+          pushLogThrottled('wa_session_failed', 120000, 'ERROR', 'WA SESSION FAILED — auto-recovering', { sessionStatus: sess });
+          if (WA_WATCHDOG && now - lastWahaRecoverAt >= WA_WATCHDOG_COOLDOWN_MS) {
+            wahaRecoverSession('session-failed').catch(() => {});
+          }
+        } else if (sess === 'SCAN_QR_CODE') {
+          // A restart cannot fix this — it needs a human to scan a QR. Alert loudly.
+          pushLogThrottled('wa_session_unlinked', 120000, 'ERROR', 'WA SESSION NEEDS RE-LINK (QR) — manual action required', { sessionStatus: sess });
+        } else if (sess === 'STARTING') {
+          // A brief STARTING is normal (a restart takes ~8s). But a session WEDGED in
+          // STARTING fails every send while never reaching FAILED/WORKING, so the other
+          // triggers miss it (observed 2026-11-13: stuck STARTING several min, delivery
+          // stalled). Recover once it has been STARTING longer than the grace window.
+          if (!sessionStartingSince) sessionStartingSince = now;
+          else if (now - sessionStartingSince > WA_STARTING_STUCK_SEC * 1000) {
+            pushLogThrottled('wa_session_starting_stuck', 120000, 'ERROR', 'WA SESSION STUCK IN STARTING — auto-recovering', { sessionStatus: sess, stuckSec: Math.round((now - sessionStartingSince) / 1000) });
+            if (WA_WATCHDOG && now - lastWahaRecoverAt >= WA_WATCHDOG_COOLDOWN_MS) {
+              wahaRecoverSession('session-starting-stuck').catch(() => {});
+            }
+          }
+        } else {
+          sessionStartingSince = 0; // WORKING (or any non-STARTING state) clears the stuck clock
+        }
+      } catch (e) { /* transient status-poll failure — ignore, retry next tick */ }
+    }
   }, 60000);
 }
 
@@ -2892,10 +2928,17 @@ let totalServerAcks = 0;
 // socket), which is the proven recovery. Cooldown caps it to ~4/hour so a truly
 // unrecoverable state (e.g. account banned) can't become a restart storm.
 const WA_WATCHDOG = String(process.env.WA_WATCHDOG || 'on').toLowerCase() !== 'off';
-const WA_WATCHDOG_FAIL_BURST = Number(process.env.WA_WATCHDOG_FAIL_BURST || 5); // sendText failures within 60s
+const WA_WATCHDOG_FAIL_BURST = Number(process.env.WA_WATCHDOG_FAIL_BURST || 5); // sendText failures within 60s = dense burst
+const WA_WATCHDOG_FAIL_SUSTAINED = Number(process.env.WA_WATCHDOG_FAIL_SUSTAINED || 10); // sendText failures within the sustained window = slow-burn rough patch
+const WA_WATCHDOG_FAIL_SUSTAINED_WINDOW_MS = Number(process.env.WA_WATCHDOG_FAIL_SUSTAINED_WINDOW_MS || 900000); // 15 min
+const WA_WATCHDOG_DROUGHT_MIN_FAILS = Number(process.env.WA_WATCHDOG_DROUGHT_MIN_FAILS || 3); // min recent fails to arm the drought trigger
+const WA_WATCHDOG_DROUGHT_SEC = Number(process.env.WA_WATCHDOG_DROUGHT_SEC || 240); // no successful WA send this long WHILE failing = drought
+const WA_STARTING_STUCK_SEC = Number(process.env.WA_STARTING_STUCK_SEC || 180); // session stuck in STARTING this long = wedged → recover
 const WA_WATCHDOG_COOLDOWN_MS = Number(process.env.WA_WATCHDOG_COOLDOWN_MS || 900000); // 15 min between recoveries
 const sendFailTimes = []; // epoch ms of recent WAHA send failures (trimmed to 5 min)
 let lastWahaRecoverAt = 0;
+let lastWaSendOkAt = Date.now(); // time of the last SUCCESSFUL WA send (for the send-drought trigger)
+let sessionStartingSince = 0; // when the WAHA session first went STARTING (0 = not starting); for stuck-STARTING detection
 let wahaRecoverCount = 0;
 let wahaRecoverInFlight = false;
 
@@ -2945,6 +2988,8 @@ async function wahaRecoverSession(reason, force = false) {
   lastServerAckAt = Date.now();
   sendsSinceServerAck = 0;
   sendFailTimes.length = 0;
+  lastWaSendOkAt = Date.now(); // reset drought clock so it doesn't re-fire during warmup
+  sessionStartingSince = 0; // reset the stuck-STARTING clock so the fresh start gets its grace
   pushLog(result.ok ? 'WARN' : 'ERROR', 'WA WATCHDOG: recovery attempt done', result);
   wahaRecoverInFlight = false;
   return result;
@@ -2959,10 +3004,24 @@ function recordSendFailure() {
   // Retain long enough to corroborate an ack-stall over its full window (the
   // 60s-checker calls failsWithin(WA_DELIVERY_STALL_SEC) to gate restarts),
   // but at least 5 min for the burst check.
-  const retainMs = Math.max(300000, WA_DELIVERY_STALL_SEC * 1000);
+  const retainMs = Math.max(300000, WA_DELIVERY_STALL_SEC * 1000, WA_WATCHDOG_FAIL_SUSTAINED_WINDOW_MS);
   while (sendFailTimes.length && sendFailTimes[0] < now - retainMs) sendFailTimes.shift();
-  if (failsWithin(60000) >= WA_WATCHDOG_FAIL_BURST && now - lastWahaRecoverAt >= WA_WATCHDOG_COOLDOWN_MS) {
-    wahaRecoverSession('send-failure-burst').catch(() => {});
+  // Two recovery triggers from real send failures (both subject to cooldown):
+  //  - BURST: a dense cluster (>=WA_WATCHDOG_FAIL_BURST in 60s) — a sudden socket wedge.
+  //  - SUSTAINED: a slow-burn rough patch (>=WA_WATCHDOG_FAIL_SUSTAINED over the window)
+  //    that never trips the 60s burst but keeps dropping sends — e.g. an aged socket
+  //    degrading (observed on GOWS 2026-11-07: ~1 fail/min for ~30min, 0 bursts).
+  const burst = failsWithin(60000) >= WA_WATCHDOG_FAIL_BURST;
+  const sustained = failsWithin(WA_WATCHDOG_FAIL_SUSTAINED_WINDOW_MS) >= WA_WATCHDOG_FAIL_SUSTAINED;
+  // DROUGHT: outbound is effectively broken when we keep failing AND nothing has gone
+  // through for a while — catches a slow-burn that stays just under the sustained count
+  // (observed 2026-11-11: ~6 fails/10min, 0 successes for ~4min, under all count thresholds).
+  // Traffic-adaptive: a success resets lastWaSendOkAt, so background noise (an isolated
+  // fail between successes) never arms it.
+  const drought = failsWithin(WA_WATCHDOG_DROUGHT_SEC * 1000) >= WA_WATCHDOG_DROUGHT_MIN_FAILS
+    && (now - lastWaSendOkAt) >= WA_WATCHDOG_DROUGHT_SEC * 1000;
+  if ((burst || sustained || drought) && now - lastWahaRecoverAt >= WA_WATCHDOG_COOLDOWN_MS) {
+    wahaRecoverSession(burst ? 'send-failure-burst' : sustained ? 'send-failure-sustained' : 'send-drought').catch(() => {});
   }
 }
 
@@ -3255,6 +3314,7 @@ async function sendWithRateLimit(chatId, text, opts = {}) {
   state.lastSendAt = nowIso();
   state.counters.sent += 1;
   state.counters.waSent += 1;
+  lastWaSendOkAt = Date.now();
 
   pushLog('INFO', 'Forward sent', {
     targetChat: chatId,
@@ -3286,6 +3346,7 @@ async function sendMediaWithRateLimit(chatId, mimetype, data, filename, caption,
     state.lastSendAt = nowIso();
     state.counters.sent += 1;
     state.counters.waSent += 1;
+    lastWaSendOkAt = Date.now();
     pushLog('INFO', 'Forward sent (media)', { targetChat: chatId, mimetype, engine: 'waha' });
     return true;
   }
@@ -3314,6 +3375,7 @@ async function sendMediaWithRateLimit(chatId, mimetype, data, filename, caption,
       state.lastSendAt = nowIso();
       state.counters.sent += 1;
       state.counters.waSent += 1;
+      lastWaSendOkAt = Date.now();
       pushLog('INFO', 'Forward sent (media)', { targetChat: chatId, mimetype, attempt });
       return true;
     } catch (err) {
@@ -3486,8 +3548,11 @@ async function getChatsSafe() {
         : (data && typeof data === 'object' ? Object.values(data) : []));
     return groups
       .map((g) => {
-        const serialized = String((g && g.id && (g.id._serialized || g.id)) || '').trim();
-        const name = String((g && (g.subject || g.name || (g.groupMetadata && g.groupMetadata.subject))) || '').trim();
+        // NOWEB: {id, subject/name}. GOWS: {JID, Name} (Go-style capitalized keys) —
+        // without these fallbacks GOWS groups parse to empty ids and the panel picker
+        // shows 0 chats (observed 2026-11-13 after the GOWS cutover).
+        const serialized = String((g && ((g.id && (g.id._serialized || g.id)) || g.JID || g.jid)) || '').trim();
+        const name = String((g && (g.subject || g.name || g.Name || (g.groupMetadata && g.groupMetadata.subject))) || '').trim();
         return { id: { _serialized: serialized, user: serialized.split('@')[0] }, name };
       })
       .filter((c) => c.id._serialized);
