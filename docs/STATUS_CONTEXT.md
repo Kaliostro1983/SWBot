@@ -4,6 +4,10 @@
 
 Поточна версія збірки: **1.5** (`VERSION`, узгоджено з `package.json` **1.5.0**).
 
+## Поточний стан (2026-11-21)
+
+- **Пуш у приватний чат (контакту) — зроблено.** `GET /api/push/chats?only_groups=0` у WAHA віддавав ті самі групи, 0 контактів. Два корені: (1) `getChatsSafe()` у WAHA-гілці тягла лише `/groups`; (2) обробник `/api/push/chats` викликав `getChatsSafe()` наживо тільки за `client` (а у WAHA `client===null` при ready) → віддавав groups-only кеш. Фікс (`index.cjs`): `getChatsSafe({includeDMs})` додає приватні `@c.us` з `/api/{session}/chats` ПОВЕРХ незмінного `/groups`-списку (роутинг не чіпано); обробник push/chats тепер працює й на WAHA (`|| WA_SEND_VIA_WAHA`) і просить `includeDMs: !onlyGroups`. `only_groups=1` лишається groups-only. ГОІ-пікери вже просять `only_groups=0` → фіча end-to-end. Деталі — CHANGELOG 2026-11-21. **Потрібен деплой** (перезапуск сервісу бота).
+
 ## Поточний стан (2026-11-13)
 
 - **Апгрейд WAHA/GOWS 2026.8.2→2026.10.1 + volume.** ГОІ отримував 502 на пуші в групи з учасником у LID-форматі — баг whatsmeow 2026.8.2 (`failed to parse device from JID`). Перестворено контейнер `swbot-waha-gows` на 2026.10.1 з **persistent volume** `swbot-gows-sessions`→`/app/.sessions` (тепер апгрейди без QR), прибрано мертвий hook `:3099`, `--restart unless-stopped`. Зроблено QR-перелінк. Перевірено: WORKING, 0 LID-помилок, інбаунд ок. Деталі — CHANGELOG 2026-11-13. Відкат NOWEB (`swbot-waha` :3006) лишається.

@@ -3528,34 +3528,71 @@ async function downloadMediaSafe(msg) {
  * Returns objects shaped like client.getChats() ({ id: { _serialized, user }, name }),
  * so existing call sites need only swap client.getChats() -> getChatsSafe().
  */
-async function getChatsSafe() {
+async function getChatsSafe(opts = {}) {
+  const includeDMs = opts.includeDMs === true;
   // WAHA mode: webjs/pupPage is unavailable (client is null), so list WhatsApp
   // GROUPS from WAHA instead. Without this, the panel's chat picker serves a
   // stale pre-cutover cache and newly-created WA groups never appear.
   if (WA_ENGINE === 'waha' || !client) {
-    const resp = await axios.get(`${WAHA_API_URL}/api/${WAHA_SESSION}/groups`, {
-      headers: WAHA_API_KEY ? { 'X-Api-Key': WAHA_API_KEY } : {},
+    const headers = WAHA_API_KEY ? { 'X-Api-Key': WAHA_API_KEY } : {};
+    // NOWEB: {id, subject/name}. GOWS: {JID, Name} (Go-style capitalized keys) —
+    // without these fallbacks GOWS groups parse to empty ids and the panel picker
+    // shows 0 chats (observed 2026-11-13 after the GOWS cutover).
+    // /chats items are flat: { id: "380...@c.us", name } — id is a string, not a
+    // nested object — but the same accessor handles both since (g.id._serialized
+    // || g.id) falls through to the string.
+    const mapEntry = (g) => {
+      const serialized = String((g && ((g.id && (g.id._serialized || g.id)) || g.JID || g.jid)) || '').trim();
+      const name = String((g && (g.subject || g.name || g.Name || (g.groupMetadata && g.groupMetadata.subject))) || '').trim();
+      return { id: { _serialized: serialized, user: serialized.split('@')[0] }, name };
+    };
+    // WAHA may return an array, {groups:[...]}, or a dict keyed by id
+    // ({ "120...@g.us": {...}, ... }) — handle all three.
+    const toList = (data, key) => (Array.isArray(data)
+      ? data
+      : (Array.isArray(data && data[key])
+        ? data[key]
+        : (data && typeof data === 'object' ? Object.values(data) : [])));
+
+    // GROUPS (unchanged canonical source): /groups returns every group the
+    // session belongs to. Routing/forwarding depends on this list, so it is kept
+    // exactly as before — DMs are only ever ADDED on top, never replace it.
+    const gresp = await axios.get(`${WAHA_API_URL}/api/${WAHA_SESSION}/groups`, {
+      headers,
       params: { limit: 1000 },
       timeout: 20000
     });
-    // WAHA may return an array, {groups:[...]}, or a dict keyed by group id
-    // ({ "120...@g.us": {...}, ... }) — handle all three.
-    const data = resp.data;
-    const groups = Array.isArray(data)
-      ? data
-      : (Array.isArray(data && data.groups)
-        ? data.groups
-        : (data && typeof data === 'object' ? Object.values(data) : []));
-    return groups
-      .map((g) => {
-        // NOWEB: {id, subject/name}. GOWS: {JID, Name} (Go-style capitalized keys) —
-        // without these fallbacks GOWS groups parse to empty ids and the panel picker
-        // shows 0 chats (observed 2026-11-13 after the GOWS cutover).
-        const serialized = String((g && ((g.id && (g.id._serialized || g.id)) || g.JID || g.jid)) || '').trim();
-        const name = String((g && (g.subject || g.name || g.Name || (g.groupMetadata && g.groupMetadata.subject))) || '').trim();
-        return { id: { _serialized: serialized, user: serialized.split('@')[0] }, name };
-      })
+    const out = toList(gresp.data, 'groups')
+      .map(mapEntry)
       .filter((c) => c.id._serialized);
+
+    // PRIVATE chats (DMs): only when explicitly requested (push picker). /groups
+    // never returns @c.us dialogs, so individual users are unreachable without
+    // this. /chats returns groups + the dialogs actually messaged; we take only
+    // the non-@g.us entries and merge them in (groups already covered above).
+    if (includeDMs) {
+      try {
+        const cresp = await axios.get(`${WAHA_API_URL}/api/${WAHA_SESSION}/chats`, {
+          headers,
+          params: { limit: 1000 },
+          timeout: 20000
+        });
+        const seen = new Set(out.map((c) => c.id._serialized));
+        for (const ch of toList(cresp.data, 'chats')) {
+          const entry = mapEntry(ch);
+          const sid = entry.id._serialized;
+          if (!sid || sid.endsWith('@g.us')) continue; // groups handled by /groups
+          if (seen.has(sid)) continue;
+          seen.add(sid);
+          out.push(entry);
+        }
+      } catch (e) {
+        pushLog('WARN', 'getChatsSafe: не вдалося отримати приватні чати з WAHA /chats', {
+          error: e && e.message ? e.message : String(e)
+        });
+      }
+    }
+    return out;
   }
   const raw = await client.pupPage.evaluate(() => {
     const out = [];
@@ -4884,9 +4921,14 @@ app.get('/api/push/chats', async (req, res) => {
     const result = {};
 
     if (platform === 'whatsapp' || platform === 'all') {
-      if (state.status === 'ready' && client) {
+      // WAHA mode keeps client === null but marks WA ready, so gate on the WAHA
+      // send path too — otherwise this branch never runs on WAHA and the picker
+      // falls back to the (groups-only) cache, hiding private contacts.
+      if ((state.status === 'ready' && client) || WA_SEND_VIA_WAHA) {
         try {
-          const chats = await getChatsSafe();
+          // Pull private DMs from WAHA only when the caller wants non-group chats;
+          // the webjs path already lists DMs, so includeDMs is a no-op there.
+          const chats = await getChatsSafe({ includeDMs: !onlyGroups });
           const list = chats
             .filter((c) => !onlyGroups || String(c.id._serialized || '').endsWith('@g.us'))
             .map((c) => {
