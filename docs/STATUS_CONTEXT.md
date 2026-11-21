@@ -4,6 +4,14 @@
 
 Поточна версія збірки: **1.5** (`VERSION`, узгоджено з `package.json` **1.5.0**).
 
+## Поточний стан (2026-11-20)
+
+- **Автовідновлення WA після ребуту/світла.** Вимкнення світла → GOWS зависає в STARTING (контейнер стартує до готовності DNS → whatsmeow backoff). Ремедій — WAHA session **stop+start** (не рестарт контейнера/сесії). Додано `gows_boot_recover.sh` + `@reboot` cron (DNS-wait → grace → stop+start). Деталі — CHANGELOG 2026-11-20, памʼять wa-hang-recovery.
+
+## Поточний стан (2026-11-16)
+
+- **Guard розміру БД GOWS.** Volume (дод. 13.11) дав побічку: `gows.db` розрослась до 6.9 ГБ — таблиця `gows_messages` (message-store WAHA, бот її не читає), переважно 3-річний history-backfill від перелінку. Новий `gows_db_guard.sh` (cron `22 3 * * *`): при >1 ГБ зупиняє контейнер, прунить gows_messages до 7 днів + VACUUM, стартує. Перший прохід: 6635→465 МБ, сесія піднялась без QR. Деталі — CHANGELOG 2026-11-16.
+
 ## Поточний стан (2026-11-13)
 
 - **Апгрейд WAHA/GOWS 2026.8.2→2026.10.1 + volume.** ГОІ отримував 502 на пуші в групи з учасником у LID-форматі — баг whatsmeow 2026.8.2 (`failed to parse device from JID`). Перестворено контейнер `swbot-waha-gows` на 2026.10.1 з **persistent volume** `swbot-gows-sessions`→`/app/.sessions` (тепер апгрейди без QR), прибрано мертвий hook `:3099`, `--restart unless-stopped`. Зроблено QR-перелінк. Перевірено: WORKING, 0 LID-помилок, інбаунд ок. Деталі — CHANGELOG 2026-11-13. Відкат NOWEB (`swbot-waha` :3006) лишається.

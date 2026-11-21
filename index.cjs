@@ -3528,7 +3528,8 @@ async function downloadMediaSafe(msg) {
  * Returns objects shaped like client.getChats() ({ id: { _serialized, user }, name }),
  * so existing call sites need only swap client.getChats() -> getChatsSafe().
  */
-async function getChatsSafe() {
+async function getChatsSafe(opts) {
+  const includeDMs = !!(opts && opts.includeDMs);
   // WAHA mode: webjs/pupPage is unavailable (client is null), so list WhatsApp
   // GROUPS from WAHA instead. Without this, the panel's chat picker serves a
   // stale pre-cutover cache and newly-created WA groups never appear.
@@ -3546,7 +3547,7 @@ async function getChatsSafe() {
       : (Array.isArray(data && data.groups)
         ? data.groups
         : (data && typeof data === 'object' ? Object.values(data) : []));
-    return groups
+    const out = groups
       .map((g) => {
         // NOWEB: {id, subject/name}. GOWS: {JID, Name} (Go-style capitalized keys) —
         // without these fallbacks GOWS groups parse to empty ids and the panel picker
@@ -3556,6 +3557,37 @@ async function getChatsSafe() {
         return { id: { _serialized: serialized, user: serialized.split('@')[0] }, name };
       })
       .filter((c) => c.id._serialized);
+    // Private dialogs (@c.us) are added on top ONLY when explicitly requested (the
+    // push-API picker, so ГОІ can message a specific USER). Groups above stay the
+    // canonical routing source and are untouched; WAHA /chats returns the private
+    // dialogs this number has actually chatted with, so we merge those in, dedup,
+    // and skip any @g.us it echoes back. Best-effort: a /chats failure still returns
+    // the groups. (WAHA-only — the webjs branch below already lists DMs.)
+    if (includeDMs) {
+      try {
+        const seen = new Set(out.map((c) => c.id._serialized));
+        const cr = await axios.get(`${WAHA_API_URL}/api/${WAHA_SESSION}/chats`, {
+          headers: WAHA_API_KEY ? { 'X-Api-Key': WAHA_API_KEY } : {},
+          params: { limit: 1000 },
+          timeout: 20000
+        });
+        const cdata = cr.data;
+        const chats = Array.isArray(cdata)
+          ? cdata
+          : (Array.isArray(cdata && cdata.chats)
+            ? cdata.chats
+            : (cdata && typeof cdata === 'object' ? Object.values(cdata) : []));
+        for (const ch of chats) {
+          const serialized = String((ch && ((ch.id && (ch.id._serialized || ch.id)) || ch.JID || ch.jid)) || '').trim();
+          if (!serialized || !serialized.endsWith('@c.us')) continue; // DMs only; groups already covered
+          if (seen.has(serialized)) continue;
+          seen.add(serialized);
+          const name = String((ch && (ch.name || ch.Name || (ch.contact && (ch.contact.name || ch.contact.pushname)))) || '').trim();
+          out.push({ id: { _serialized: serialized, user: serialized.split('@')[0] }, name });
+        }
+      } catch (_) { /* DM fetch is best-effort — groups are still returned */ }
+    }
+    return out;
   }
   const raw = await client.pupPage.evaluate(() => {
     const out = [];
@@ -4884,9 +4916,9 @@ app.get('/api/push/chats', async (req, res) => {
     const result = {};
 
     if (platform === 'whatsapp' || platform === 'all') {
-      if (state.status === 'ready' && client) {
+      if ((state.status === 'ready' && client) || WA_SEND_VIA_WAHA) {
         try {
-          const chats = await getChatsSafe();
+          const chats = await getChatsSafe({ includeDMs: !onlyGroups });
           const list = chats
             .filter((c) => !onlyGroups || String(c.id._serialized || '').endsWith('@g.us'))
             .map((c) => {
