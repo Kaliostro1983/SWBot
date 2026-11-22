@@ -1522,11 +1522,30 @@ function startAddonCheckers() {
           else if (now - sessionStartingSince > WA_STARTING_STUCK_SEC * 1000) {
             pushLogThrottled('wa_session_starting_stuck', 120000, 'ERROR', 'WA SESSION STUCK IN STARTING — auto-recovering', { sessionStatus: sess, stuckSec: Math.round((now - sessionStartingSince) / 1000) });
             if (WA_WATCHDOG && now - lastWahaRecoverAt >= WA_WATCHDOG_COOLDOWN_MS) {
-              wahaRecoverSession('session-starting-stuck').catch(() => {});
+              wahaRecoverSession('session-starting-stuck', false, { method: 'stop_start' }).catch(() => {});
             }
           }
         } else {
           sessionStartingSince = 0; // WORKING (or any non-STARTING state) clears the stuck clock
+          // Inbound-silence recovery (B): a WORKING session that has RECEIVED nothing for
+          // WA_INBOUND_SILENCE_SEC is a silent stall building toward a flush of stale
+          // messages. Force a clean stop+start to deliver promptly instead of letting
+          // hours of backlog pile up. Guarded by an inbound baseline + recover cooldown.
+          // (A per-chat stall where other chats keep flowing won't trip this — that case
+          // is covered by the stale-burst ALERT; only a global silence recovers here.)
+          if (WA_WATCHDOG && WA_SEND_VIA_WAHA && sess === 'WORKING'
+              && WA_INBOUND_SILENCE_SEC > 0 && state.waLastIncomingAt) {
+            const inAgeMs = now - Date.parse(state.waLastIncomingAt);
+            if (Number.isFinite(inAgeMs) && inAgeMs > WA_INBOUND_SILENCE_SEC * 1000
+                && now - lastWahaRecoverAt >= WA_WATCHDOG_COOLDOWN_MS) {
+              pushLogThrottled('wa_inbound_silence', 120000, 'ERROR',
+                'WA INBOUND SILENT too long — auto-recovering (stop+start)',
+                { silentSec: Math.round(inAgeMs / 1000), thresholdSec: WA_INBOUND_SILENCE_SEC });
+              sendAddonAlert(WA_STALE_ALERT_PLATFORM, WA_STALE_ALERT_CHAT,
+                `⚠️ WA INBOUND SILENT ~${Math.round(inAgeMs / 60000)} хв — сесія жива, але не отримує.\nРоблю авто-реконект (stop+start), щоб не накопичувати застій.`).catch(() => {});
+              wahaRecoverSession('inbound-silence', false, { method: 'stop_start' }).catch(() => {});
+            }
+          }
         }
       } catch (e) { /* transient status-poll failure — ignore, retry next tick */ }
     }
@@ -2950,7 +2969,7 @@ function failsWithin(ms) {
 // Restart the WAHA session to re-establish the Baileys socket. Tries the
 // resource-style /restart first, falls back to /stop + /start. Returns a result
 // object; never throws. `force` bypasses the cooldown (manual trigger).
-async function wahaRecoverSession(reason, force = false) {
+async function wahaRecoverSession(reason, force = false, opts = {}) {
   const now = Date.now();
   if (!force && (wahaRecoverInFlight || now - lastWahaRecoverAt < WA_WATCHDOG_COOLDOWN_MS)) {
     return { ok: false, skipped: true, reason: 'cooldown_or_inflight' };
@@ -2968,17 +2987,27 @@ async function wahaRecoverSession(reason, force = false) {
     sendsSinceAck: sendsSinceServerAck
   });
   let result = { ok: false, reason };
+  const stopStart = async () => {
+    await axios.post(`${base}/stop`, {}, { headers, timeout: 30000 }).catch(() => {});
+    await sleep(3000);
+    const r2 = await axios.post(`${base}/start`, {}, { headers, timeout: 30000 });
+    return { ok: true, method: 'stop+start', status: r2.status };
+  };
   try {
-    const r = await axios.post(`${base}/restart`, {}, { headers, timeout: 30000 });
-    result = { ok: true, method: 'restart', status: r.status };
+    if (opts.method === 'stop_start') {
+      // Proven un-wedge for a STALLED/STUCK session: a plain /restart returns 201 but
+      // does NOT clear the wedge (verified 2026-11-20). The inbound-stall recovery and
+      // the boot-recover both rely on a clean stop+start.
+      result = await stopStart();
+    } else {
+      const r = await axios.post(`${base}/restart`, {}, { headers, timeout: 30000 });
+      result = { ok: true, method: 'restart', status: r.status };
+    }
   } catch (err) {
     const st = err?.response?.status;
-    pushLog('WARN', 'WA WATCHDOG: /restart failed, trying stop+start', { status: st ?? null, error: String(err?.message || err).slice(0, 120) });
+    pushLog('WARN', 'WA WATCHDOG: recover failed, trying stop+start', { status: st ?? null, error: String(err?.message || err).slice(0, 120) });
     try {
-      await axios.post(`${base}/stop`, {}, { headers, timeout: 30000 }).catch(() => {});
-      await sleep(3000);
-      const r2 = await axios.post(`${base}/start`, {}, { headers, timeout: 30000 });
-      result = { ok: true, method: 'stop+start', status: r2.status };
+      result = await stopStart();
     } catch (err2) {
       result = { ok: false, method: 'stop+start', status: err2?.response?.status ?? null, error: String(err2?.message || err2).slice(0, 120) };
     }
@@ -3262,6 +3291,48 @@ function guardForwardDuplicate(target, content, kind) {
 // Modes: off | shadow (log only, still forwards) | active (drops).
 const WA_STALE_MODE = String(process.env.WA_STALE_MODE || 'shadow').toLowerCase();
 const WA_STALE_MAX_SEC = Number(process.env.WA_STALE_MAX_SEC || 900); // 15 min
+// Real-time stall ALERT (shadow mode keeps forwarding — NOTHING is dropped). When old
+// WA messages start flushing (reconnect/offline-queue replay), aggregate the burst and
+// alert a monitored chat ONCE so the operator sees the moment live and can react.
+// Recovery is NOT fired here: a stop+start mid-flush would 422-drop the in-flight
+// forwards (the very messages we must not lose). Shortening the stall is handled
+// proactively by the inbound-SILENCE trigger in the 60s checker instead.
+const WA_STALE_ALERT_CHAT = String(process.env.WA_STALE_ALERT_CHAT || '120363409054735090@g.us'); // "ГОІ debug" (full JID required)
+const WA_STALE_ALERT_PLATFORM = String(process.env.WA_STALE_ALERT_PLATFORM || 'whatsapp');
+const WA_STALE_ALERT_MIN = Number(process.env.WA_STALE_ALERT_MIN || 3);        // stale msgs to arm an alert
+const WA_STALE_BURST_GAP_MS = Number(process.env.WA_STALE_BURST_GAP_MS || 120000);   // 2 min quiet ⇒ new burst
+const WA_STALE_ALERT_COOLDOWN_MS = Number(process.env.WA_STALE_ALERT_COOLDOWN_MS || 600000); // 10 min between alerts
+// Inbound-silence recovery: a WORKING session that stops RECEIVING for this long is the
+// lead-up to a flush (socket half-dead / offline-queue building) — force a clean
+// stop+start to deliver promptly instead of accumulating hours of backlog.
+const WA_INBOUND_SILENCE_SEC = Number(process.env.WA_INBOUND_SILENCE_SEC || 900); // 15 min (0 = off)
+let staleBurst = { count: 0, firstAt: 0, lastAt: 0, oldestWaAgeSec: 0, chats: new Set(), alertedAt: 0, recovered: false };
+
+function noteStaleWaBurst(info) {
+  const now = Date.now();
+  if (now - staleBurst.lastAt > WA_STALE_BURST_GAP_MS) {
+    staleBurst = { count: 0, firstAt: now, lastAt: now, oldestWaAgeSec: 0, chats: new Set(), alertedAt: 0, recovered: false };
+  }
+  staleBurst.count += 1;
+  staleBurst.lastAt = now;
+  staleBurst.oldestWaAgeSec = Math.max(staleBurst.oldestWaAgeSec, Number(info.waAgeSec) || 0);
+  if (info.chatId) staleBurst.chats.add(String(info.chatId));
+
+  // (A) one aggregated alert per burst, cooldown-throttled.
+  if (staleBurst.count >= WA_STALE_ALERT_MIN && (now - staleBurst.alertedAt) > WA_STALE_ALERT_COOLDOWN_MS) {
+    staleBurst.alertedAt = now;
+    const ageSec = staleBurst.oldestWaAgeSec;
+    const ageStr = ageSec >= 3600 ? `${(ageSec / 3600).toFixed(1)} год` : `${Math.round(ageSec / 60)} хв`;
+    const chats = Array.from(staleBurst.chats)
+      .map((c) => resolveChatName('whatsapp', c) || c)
+      .slice(0, 6).join(', ');
+    const text = `⚠️ WA INBOUND STALL\nСтарі перехоплення доставляються пачкою із запізненням (reconnect/offline-flush).\nК-сть у пачці: ${staleBurst.count}+ | найстаріше: ~${ageStr} тому\nЧат(и): ${chats}\nПовідомлення НЕ втрачені — пересилаються. Якщо повторюється — перевір зв'язок телефона акаунта.`;
+    sendAddonAlert(WA_STALE_ALERT_PLATFORM, WA_STALE_ALERT_CHAT, text).catch(() => {});
+    pushLog('ERROR', 'WA INBOUND STALL detected (stale burst)', {
+      count: staleBurst.count, oldestWaAgeSec: ageSec, chats: Array.from(staleBurst.chats)
+    });
+  }
+}
 
 // Returns true when the caller should SKIP (active mode + stale). In shadow it
 // only logs. Logs BOTH the WA-send age and the content-timestamp age so the next
@@ -3283,6 +3354,7 @@ function isStaleWaMessage(m) {
     thresholdSec: WA_STALE_MAX_SEC,
     preview: String(m.rawText || '').slice(0, 80)
   };
+  noteStaleWaBurst(info); // real-time alert + auto-recovery (runs in every mode)
   if (WA_STALE_MODE === 'active') {
     noteIgnored('wa_stale');
     pushLog('WARN', 'WA stale message dropped (history replay)', info);
