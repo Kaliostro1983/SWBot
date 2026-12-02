@@ -3364,6 +3364,38 @@ function isStaleWaMessage(m) {
   return false;
 }
 
+// Resolve a raw phone / phone-based @c.us WhatsApp id to the chatId the engine actually
+// routes to. A contact migrated to LID addressing must be messaged at its @lid id —
+// sending to the phone @c.us HANGS whatsmeow (3×30s = 90s), which blocked ГОІ's push
+// workers and cascaded into a flood of "FastAPI POST failed" (2026-11-23). WAHA's
+// /api/contacts/check-exists returns the right chatId; cache it. Groups and ids that are
+// already @lid/@g.us pass through untouched. Best-effort: on failure fall back to the
+// @c.us form (the short push timeout keeps an undeliverable send from hanging anyway).
+const WA_CHATID_CACHE_TTL_MS = Number(process.env.WA_CHATID_CACHE_TTL_MS || 86400000); // 24h
+const WA_PUSH_SEND_TIMEOUT_MS = Number(process.env.WA_PUSH_SEND_TIMEOUT_MS || 12000); // per-attempt (backstop)
+const waChatIdCache = new Map();
+async function resolveWaChatId(chatId) {
+  const raw = String(chatId || '').trim();
+  if (!raw || raw.includes('@g.us') || raw.endsWith('@lid')) return raw;
+  const digits = raw.replace(/@c\.us$/i, '').replace(/[^\d]/g, '');
+  if (!digits) return raw;
+  const cached = waChatIdCache.get(digits);
+  if (cached && Date.now() - cached.at < WA_CHATID_CACHE_TTL_MS) return cached.id;
+  try {
+    const headers = WAHA_API_KEY ? { 'X-Api-Key': WAHA_API_KEY } : {};
+    const r = await axios.get(`${WAHA_API_URL}/api/contacts/check-exists`, {
+      headers, params: { phone: digits, session: WAHA_SESSION }, timeout: 8000
+    });
+    const d = r && r.data;
+    if (d && d.numberExists && d.chatId) {
+      const id = String(d.chatId);
+      waChatIdCache.set(digits, { id, at: Date.now() });
+      return id;
+    }
+  } catch (_) { /* resolve is best-effort — fall through to the @c.us form */ }
+  return raw.endsWith('@c.us') ? raw : `${digits}@c.us`;
+}
+
 async function sendWithRateLimit(chatId, text, opts = {}) {
   // skipDedup: деякі шляхи (прямий /api/push/send) навмисно шлють ідентичний
   // текст (напр. короткий коментар втрат) — для них контент-дедуп НЕ застосовуємо.
@@ -3375,7 +3407,7 @@ async function sendWithRateLimit(chatId, text, opts = {}) {
   }
 
   if (WA_SEND_VIA_WAHA) {
-    await wahaApiSend('sendText', { chatId, text });
+    await wahaApiSend('sendText', { chatId, text }, opts.timeoutMs || 30000);
   } else {
     // client.sendMessage uses getChat({getAsModel:false}) internally — avoids model
     // serialization that throws error 'r' for some groups via getChatById.
@@ -5101,10 +5133,13 @@ app.post('/api/push/send', async (req, res) => {
       // Прямий push від ГОІ — навмисні повідомлення; виключаємо з контент-дедупу
       // (інакше ідентичний короткий коментар втрат тихо губиться у 20-хв вікні),
       // але рейт-ліміт SEND_DELAY_MS зберігається.
+      // Резолвимо сирий телефон/@c.us у правильний chatId (@lid для LID-контактів),
+      // інакше відправка на @c.us висить 90с і блокує воркери ГОІ (інцидент 2026-11-23).
+      const waChatId = await resolveWaChatId(chatId);
       if (imageBase64) {
-        sent = await sendMediaWithRateLimit(chatId, 'image/png', imageBase64, 'map.png', text || undefined, { skipDedup: true });
+        sent = await sendMediaWithRateLimit(waChatId, 'image/png', imageBase64, 'map.png', text || undefined, { skipDedup: true });
       } else {
-        sent = await sendWithRateLimit(chatId, text, { skipDedup: true });
+        sent = await sendWithRateLimit(waChatId, text, { skipDedup: true, timeoutMs: WA_PUSH_SEND_TIMEOUT_MS });
       }
     }
 
