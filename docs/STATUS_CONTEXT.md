@@ -4,6 +4,11 @@
 
 Поточна версія збірки: **1.5** (`VERSION`, узгоджено з `package.json` **1.5.0**).
 
+## Поточний стан (2026-12-07)
+
+- **Push API: опційний токен** `PUSH_API_TOKEN` (`X-Push-Token`) — для браузерної кнопки з shepit.space (userscript). localhost(ГОІ) без токена, віддалено з токеном. Деталі — CHANGELOG 2026-12-07.
+- **Автовідновлення Signal після ребуту.** Вимкнення світла → хост ребут → signal-cli-api піднімається, але акаунт не вантажиться (AccountCheckException, дані цілі) → Signal лежить до ручного рестарту. Додано `signal_recover.sh` + `@reboot` cron (grace + anti-burst кулдаун, ОДИН рестарт signal-cli-api). Поряд з `gows_boot_recover.sh`. Здоров'я Signal судити за bridge `/linked`, не за raw `/v1/accounts` (десинк).
+
 ## Поточний стан (2026-11-23)
 
 - **Фікс каскаду push→ingest.** ГОІ пушив сирим номером `+380934886300` (LID-контакт) → бот слав на `@c.us` → 90с завис → блокував воркери ГОІ → ingest бота таймаутив («FastAPI POST failed» лавина). Фікс: `resolveWaChatId` (телефон/@c.us→@lid через check-exists, кеш) + короткий push-таймаут. Рестарт radio63 для негайного полегшення. Деталі — CHANGELOG 2026-11-23.

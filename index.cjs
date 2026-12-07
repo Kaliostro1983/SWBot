@@ -74,6 +74,10 @@ const WAHA_API_URL = String(process.env.WAHA_API_URL || 'http://localhost:3006')
 const WAHA_API_KEY = String(process.env.WAHA_API_KEY || '').trim();
 const WAHA_SESSION = String(process.env.WAHA_SESSION || 'default').trim();
 const WAHA_WEBHOOK_SECRET = String(process.env.WAHA_WEBHOOK_SECRET || '').trim();
+// Optional token for the external push API (/api/push/*). GOI calls it from localhost
+// with no token; a browser userscript over Tailscale must send X-Push-Token. Unset =
+// API stays open (back-compat). See docs + the shepit.space send-button userscript.
+const PUSH_API_TOKEN = String(process.env.PUSH_API_TOKEN || '').trim();
 // WAHA sends occasionally fail with a transient WhatsApp/Baileys error (HTTP
 // 500 "not-acceptable") — like the webjs/Signal/FastAPI paths, retry before
 // giving up so a momentary hiccup doesn't drop a forward/push.
@@ -1636,6 +1640,9 @@ function panelAuthMiddleware(req, res, next) {
   // WAHA (NOWEB) webhook — machine-to-machine from the local WAHA container;
   // guarded by WAHA_WEBHOOK_SECRET in the handler, not by the panel cookie.
   if (p === '/api/waha/webhook' && req.method === 'POST') return next();
+  // External push API (GOI + browser userscript) — guarded by PUSH_API_TOKEN in the
+  // handler (localhost bypass), not by the panel cookie.
+  if (p.startsWith('/api/push/')) return next();
   if (p === '/api/panel-auth/login' && req.method === 'POST') return next();
   if (p === '/api/panel-auth/logout' && req.method === 'POST') return next();
   if (p === '/api/panel-auth/me') return next();
@@ -1654,6 +1661,19 @@ function panelAuthMiddleware(req, res, next) {
   }
 
   return res.redirect(302, '/login.html');
+}
+
+// Guards the external push API (/api/push/*). GOI calls it from localhost with no token;
+// a browser userscript over Tailscale must present X-Push-Token. PUSH_API_TOKEN unset =
+// open (back-compat, current behaviour).
+function pushAuthGuard(req, res, next) {
+  if (!PUSH_API_TOKEN) return next();
+  const ip = String((req.socket && req.socket.remoteAddress) || req.ip || '');
+  const isLocal = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' || ip.endsWith(':127.0.0.1');
+  if (isLocal) return next();
+  if (req.get('X-Push-Token') === PUSH_API_TOKEN) return next();
+  pushLogThrottled('push_auth_denied', 10000, 'WARN', 'Push API: bad/missing X-Push-Token', { ip, path: req.path });
+  return res.status(401).json({ ok: false, message: 'invalid or missing X-Push-Token' });
 }
 
 fs.mkdirSync(LOG_DIR, { recursive: true });
@@ -4972,7 +4992,7 @@ function startHeartbeat() {
 // GET /api/push/accounts  — активні підключені акаунти
 // Повертає статус WhatsApp і Signal для зовнішніх сервісів.
 // ---------------------------------------------------------------------------
-app.get('/api/push/accounts', (req, res) => {
+app.get('/api/push/accounts', pushAuthGuard, (req, res) => {
   const accounts = [];
 
   // WhatsApp
@@ -5007,7 +5027,7 @@ app.get('/api/push/accounts', (req, res) => {
 // Повертає список доступних чатів для надсилання повідомлень.
 // За замовчуванням platform=all, only_groups=0 (всі чати).
 // ---------------------------------------------------------------------------
-app.get('/api/push/chats', async (req, res) => {
+app.get('/api/push/chats', pushAuthGuard, async (req, res) => {
   const platform = String(req.query.platform || 'all').trim();
   const refresh = String(req.query.refresh || '').trim() === '1';
   const onlyGroups = String(req.query.only_groups || '0') !== '0';
@@ -5095,7 +5115,7 @@ app.get('/api/push/chats', async (req, res) => {
 // POST /api/push/send  — надіслати повідомлення безпосередньо в чат
 // Body: { platform, chat_id, text, image_base64? }
 // ---------------------------------------------------------------------------
-app.post('/api/push/send', async (req, res) => {
+app.post('/api/push/send', pushAuthGuard, async (req, res) => {
   try {
     const platform = String(req.body?.platform || '').trim();
     const chatId = String(req.body?.chat_id || '').trim();
