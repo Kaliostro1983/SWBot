@@ -95,6 +95,10 @@ const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const LOG_DIR = path.join(ROOT_DIR, 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'bot.log');
 const SIGNAL_RAW_LOG_FILE = path.join(LOG_DIR, 'signal_raw.ndjson');
+// Persistent push-send ledger (NDJSON). Unlike bot.log it is NEVER cleared on
+// restart — it lets a push be traced after the fact (GOI X-Request-Id ↔ GOWS
+// key.id ↔ delivery ack). Size-capped only (truncateFileIfTooLarge).
+const PUSH_SEND_LOG_FILE = path.join(LOG_DIR, 'push_send.ndjson');
 const HEALTH_FILE = path.join(LOG_DIR, 'health.json');
 const AUTH_DIR = path.join(ROOT_DIR, '.wwebjs_auth');
 const CACHE_DIR = path.join(ROOT_DIR, '.wwebjs_cache');
@@ -1958,6 +1962,24 @@ function pushLogThrottled(key, minIntervalMs, level, message, meta = null) {
   pushLog(level, message, meta);
 }
 
+// Append one record to the persistent push-send ledger (push_send.ndjson).
+// This file is NOT wiped on restart (unlike bot.log) and NOT subject to the
+// 400-entry ring buffer (unlike /api/logs), so a push stays traceable long
+// after the fact: GOI's X-Request-Id ↔ the GOWS key.id we captured ↔ ack.
+// Write failures are swallowed — logging must never break a push.
+function logPushSend(record) {
+  try {
+    truncateFileIfTooLarge(PUSH_SEND_LOG_FILE, PUSH_SEND_LOG_MAX_BYTES);
+    fs.appendFileSync(
+      PUSH_SEND_LOG_FILE,
+      JSON.stringify({ ts: nowIso(), ...record }) + '\n',
+      'utf8'
+    );
+  } catch {
+    // non-critical
+  }
+}
+
 function isIgnorableWaPuppeteerProtocolError(errLike) {
   const msg = String(errLike?.message || errLike || '');
   return (
@@ -2796,6 +2818,7 @@ async function requestSignalLinkQr(deviceName, options = {}) {
 // Maximum log file sizes before auto-truncation (prevents ENOSPC crashes).
 const LOG_MAX_BYTES = 50 * 1024 * 1024;        // 50 MB — bot.log
 const SIGNAL_RAW_MAX_BYTES = 50 * 1024 * 1024; // 50 MB — signal_raw.ndjson
+const PUSH_SEND_LOG_MAX_BYTES = 20 * 1024 * 1024; // 20 MB — push_send.ndjson (persistent)
 
 function truncateFileIfTooLarge(filePath, maxBytes) {
   try {
@@ -3427,11 +3450,13 @@ async function sendWithRateLimit(chatId, text, opts = {}) {
   }
 
   if (WA_SEND_VIA_WAHA) {
-    await wahaApiSend('sendText', { chatId, text }, opts.timeoutMs || 30000);
+    const r = await wahaApiSend('sendText', { chatId, text }, opts.timeoutMs || 30000);
+    if (opts.capture) opts.capture.waId = rawWaId(r && (r.id || (r.key && r.key.id) || r._serialized));
   } else {
     // client.sendMessage uses getChat({getAsModel:false}) internally — avoids model
     // serialization that throws error 'r' for some groups via getChatById.
-    await client.sendMessage(chatId, text);
+    const r = await client.sendMessage(chatId, text);
+    if (opts.capture) opts.capture.waId = rawWaId(r && r.id);
   }
 
   lastSendTs = Date.now();
@@ -3461,11 +3486,12 @@ async function sendMediaWithRateLimit(chatId, mimetype, data, filename, caption,
     // base64 (same as webjs MessageMedia). No Chromium → no 60s hang.
     const isImage = String(mimetype || '').startsWith('image/');
     const file = { mimetype, filename: filename || (isImage ? 'image' : 'file'), data };
-    await wahaApiSend(
+    const r = await wahaApiSend(
       isImage ? 'sendImage' : 'sendFile',
       { chatId, file, caption: caption || undefined },
       WA_MEDIA_SEND_TIMEOUT_MS
     );
+    if (opts.capture) opts.capture.waId = rawWaId(r && (r.id || (r.key && r.key.id) || r._serialized));
     lastSendTs = Date.now();
     state.lastSendAt = nowIso();
     state.counters.sent += 1;
@@ -3488,13 +3514,14 @@ async function sendMediaWithRateLimit(chatId, mimetype, data, filename, caption,
     try {
       const sendP = client.sendMessage(chatId, media, { caption: caption || undefined });
       sendP.catch(() => {}); // avoid unhandledRejection if this attempt is abandoned
-      await Promise.race([
+      const r = await Promise.race([
         sendP,
         new Promise((_, rej) => setTimeout(
           () => rej(new Error(`media send timeout after ${WA_MEDIA_SEND_TIMEOUT_MS}ms`)),
           WA_MEDIA_SEND_TIMEOUT_MS
         ))
       ]);
+      if (opts.capture) opts.capture.waId = rawWaId(r && r.id);
       lastSendTs = Date.now();
       state.lastSendAt = nowIso();
       state.counters.sent += 1;
@@ -5116,12 +5143,16 @@ app.get('/api/push/chats', pushAuthGuard, async (req, res) => {
 // Body: { platform, chat_id, text, image_base64? }
 // ---------------------------------------------------------------------------
 app.post('/api/push/send', pushAuthGuard, async (req, res) => {
+  // X-Request-Id (GOI sends it) — logged alongside the captured GOWS key.id so a
+  // push can be traced end-to-end in push_send.ndjson. Also echoed in the response
+  // so the caller can correlate without reading our logs.
+  const reqId = String(req.get('X-Request-Id') || '').slice(0, 64) || null;
+  const platform = String(req.body?.platform || '').trim();
+  const chatId = String(req.body?.chat_id || '').trim();
+  const text = String(req.body?.text || '').trim();
+  const imageBase64 = String(req.body?.image_base64 || '').trim();
+  const capture = {}; // send wrappers fill capture.waId (GOWS key.id, 3EB0…)
   try {
-    const platform = String(req.body?.platform || '').trim();
-    const chatId = String(req.body?.chat_id || '').trim();
-    const text = String(req.body?.text || '').trim();
-    const imageBase64 = String(req.body?.image_base64 || '').trim();
-
     if (!['whatsapp', 'signal'].includes(platform)) {
       return res.status(400).json({ ok: false, message: 'platform must be "whatsapp" or "signal"' });
     }
@@ -5156,20 +5187,43 @@ app.post('/api/push/send', pushAuthGuard, async (req, res) => {
       // Резолвимо сирий телефон/@c.us у правильний chatId (@lid для LID-контактів),
       // інакше відправка на @c.us висить 90с і блокує воркери ГОІ (інцидент 2026-11-23).
       const waChatId = await resolveWaChatId(chatId);
+      capture.waChatId = waChatId;
       if (imageBase64) {
-        sent = await sendMediaWithRateLimit(waChatId, 'image/png', imageBase64, 'map.png', text || undefined, { skipDedup: true });
+        sent = await sendMediaWithRateLimit(waChatId, 'image/png', imageBase64, 'map.png', text || undefined, { skipDedup: true, capture });
       } else {
-        sent = await sendWithRateLimit(waChatId, text, { skipDedup: true, timeoutMs: WA_PUSH_SEND_TIMEOUT_MS });
+        sent = await sendWithRateLimit(waChatId, text, { skipDedup: true, timeoutMs: WA_PUSH_SEND_TIMEOUT_MS, capture });
       }
     }
 
     sent = sent !== false; // normalize undefined → true
     state.lastSendAt = nowIso();
-    pushLog('INFO', 'Direct push sent', { platform, chatId, hasImage: Boolean(imageBase64), sent });
-    res.json({ ok: true, sent });
+    pushLog('INFO', 'Direct push sent', { platform, chatId, hasImage: Boolean(imageBase64), sent, reqId, waId: capture.waId || null });
+    logPushSend({
+      result: 'ok',
+      reqId,
+      platform,
+      chatId,
+      waChatId: capture.waChatId || null, // resolved @lid/@g.us actually sent to
+      hasImage: Boolean(imageBase64),
+      textLen: text.length,
+      sent,              // false only if content-dedup skipped it
+      waId: capture.waId || null // GOWS key.id (3EB0…) → matches message.ack events
+    });
+    res.json({ ok: true, sent, req_id: reqId, wa_id: capture.waId || null });
   } catch (error) {
-    pushLog('ERROR', 'Direct push failed', { error: error.message });
-    res.status(500).json({ ok: false, message: error.message });
+    pushLog('ERROR', 'Direct push failed', { error: error.message, reqId });
+    logPushSend({
+      result: 'error',
+      reqId,
+      platform,
+      chatId,
+      waChatId: capture.waChatId || null,
+      hasImage: Boolean(imageBase64),
+      textLen: text.length,
+      sent: false,
+      error: String(error.message || error).slice(0, 200)
+    });
+    res.status(500).json({ ok: false, message: error.message, req_id: reqId });
   }
 });
 
